@@ -37,7 +37,7 @@ and supports the Metal3 and Apple7 GPU families.
 | Wi-Fi | With `--wifi SSID` (Intel): AX200, AX201, AX210, AX211, BE200, BE201, and the 9000-series and other `iwlwifi` PCIe parts the driver lists.<br>MediaTek MT7921 and MT7922 (`mt7921e`), MT7925 (`mt7925e`), MT7996 (`mt7996e`).<br>Realtek RTL8821CE, RTL8822CE/BE, RTL8852BE/BTE (`rtw88`/`rtw89`). |
 | Bluetooth | USB and PCIe controllers bridged to the guest, including Intel AX200/AX201/AX210/AX211/BE200 Bluetooth, Realtek RTL8761BU/8822B/8852BU and MediaTek USB parts, with the chip's firmware and configuration bundled. |
 | Audio | Intel HDA codecs (Realtek ALC2xx/ALC3xx, Cirrus, Conexant, IDT/SigmaTel) and HDMI/DisplayPort audio through the GPU, AMD ACP 6.x/7.x and Renoir, Intel DSP/SOF topologies, and USB Audio Class 1/2/3 devices. |
-| Sleep | S3 suspend and wake are not implemented yet: macOS sleeps the display and parks the guest while the PC stays on. |
+| Sleep | Sleep turns the display off and parks the guest while the PC stays on; the power button, a key or the pointer wakes it. There is no S3-powered sleep yet. |
 | USB | xHCI (USB 3) and EHCI controllers, hubs, USB disks. |
 | Input | USB keyboards and mice. PS/2 keyboards, mice and Synaptics or Elantech touchpads. |
 

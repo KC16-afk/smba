@@ -312,8 +312,13 @@ impl AppleDevices {
             .map(|peripheral| peripheral.ports.input.leds())
     }
 
-    /// One host input change for the attached peripheral.
+    /// One host input change for the attached peripheral. On a sleeping
+    /// SoC any key, button or motion wakes it first, as a Mac's keyboard
+    /// and pointer do: sleep turns the display off and leaves the PC on.
     pub fn input(&mut self, input: Input) -> Result<()> {
+        if self.sleep.asleep {
+            self.wake(smc::WakeSource::PowerButton);
+        }
         self.usb_masters
             .iter_mut()
             .find_map(|master| master.peripheral.as_mut())

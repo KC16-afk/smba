@@ -48,8 +48,9 @@ fn from_disk(
     // exit, so this gives `DEBUG_ACK_SECONDS`, well inside the watchdog
     // mechanism a panic arms (`guest_timeouts`). Machine timeout boot-args are in picoseconds
     // (osfmk/kern/startup.h), converted to ticks only when overridden.
-    // System sleep is not modeled, so `noidle` stops the idle timer that
-    // would ask for it.
+    // System sleep parks the guest and turns the display off while the PC
+    // stays on; the power button, a key or the pointer wakes it (`sleep`).
+    // XNU's idle timer may therefore sleep the system, as a Mac's does.
     // The guest's Bluetooth controller is a USB function on the native hub
     // (`stela_soc::usb::hci`), so the tree says the board's Bluetooth is on
     // USB: `/arm-io/bluetooth` `transport-encoding` 0, where J473's says 7
@@ -62,7 +63,7 @@ fn from_disk(
         ecid: options.ecid,
         boot_command: options.boot_command,
         boot_args: format!(
-            "-v serial=3 serial-device-name=uart0 ml-timeout-debug-ack={} noidle=1",
+            "-v serial=3 serial-device-name=uart0 ml-timeout-debug-ack={}",
             stela_boot_core::guest_timeouts::picoseconds(DEBUG_ACK_SECONDS)
         ),
         ..boot_bundle::Options::default()

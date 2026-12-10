@@ -133,10 +133,17 @@ impl AppleDevices {
             return;
         }
         if !matches!(self.sleep.wake_masks, Some((_, Some(_)))) {
-            self.halt(
-                "SoC sleep on a board whose AOP wake masks or SMC.CPUWakeupAP are not modeled: no wake could reach the AP".into(),
-            );
-            return;
+            // A board whose AOP wake masks or `SMC.CPUWakeupAP` are not
+            // modeled can still be woken by the SMC's own sources: the host
+            // power button and any key or pointer, which the mount gives
+            // the SMC ([`Self::wake`]). The PC stays on; only the display
+            // darkens, as a Mac's does in sleep.
+            if self.sleep.wake_masks.is_some() {
+                self.halt(
+                    "SoC sleep on a board whose SMC.CPUWakeupAP is not modeled: no wake could reach the AP".into(),
+                );
+                return;
+            }
         }
         self.smc().expect("the SMC took slpa").enter_sleep();
         self.sleep.asleep = true;
@@ -166,25 +173,27 @@ impl AppleDevices {
     }
 
     /// The SMC wakes the sleeping SoC for `source`, if the AP left the
-    /// SMC's wake unmasked.
+    /// SMC's wake unmasked. A board whose AOP wake masks are not modeled
+    /// takes the SMC's own wake: the power button and any key or pointer
+    /// reach it from the mount, so the PC stays on and only the display
+    /// darkens.
     pub(super) fn wake(&mut self, source: WakeSource) {
-        let Some((masks, Some(smc_wake))) = self.sleep.wake_masks else {
-            return;
-        };
-        let enabled = self
-            .bus
-            .device::<WakeMasks>(masks)
-            .expect("the wake mask id names its model")
-            .enabled(smc_wake);
-        match enabled {
-            Ok(true) => {}
-            Ok(false) => {
-                self.sleep.log.push_back(PowerLog::Masked(name(source)));
-                return;
-            }
-            Err(reason) => {
-                self.halt(format!("SoC wake by the {}: {reason}", name(source)));
-                return;
+        if let Some((masks, Some(smc_wake))) = self.sleep.wake_masks {
+            let enabled = self
+                .bus
+                .device::<WakeMasks>(masks)
+                .expect("the wake mask id names its model")
+                .enabled(smc_wake);
+            match enabled {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.sleep.log.push_back(PowerLog::Masked(name(source)));
+                    return;
+                }
+                Err(reason) => {
+                    self.halt(format!("SoC wake by the {}: {reason}", name(source)));
+                    return;
+                }
             }
         }
         let Some(address) = self.locked_reset_vector(self.sleep.boot) else {
@@ -436,5 +445,36 @@ mod tests {
             devices.take_reset().map(|reset| reset.transition),
             Some(Transition::Halt)
         );
+    }
+
+    #[test]
+    fn a_board_without_modeled_wake_masks_keeps_the_pc_on_and_wakes_by_button_or_input() {
+        let mut devices = board();
+        devices.sleep.wake_masks = None;
+        sleep(&mut devices);
+        assert!(devices.asleep(), "the guest sleeps");
+        assert_eq!(devices.take_reset(), None, "the PC stays on");
+        assert_eq!(devices.take_power_log(), Some(PowerLog::Sleep));
+        devices.power_button(true).unwrap();
+        devices.power_button(false).unwrap();
+        assert!(!devices.asleep(), "the power button wakes it");
+        assert_eq!(
+            devices.take_power_log(),
+            Some(PowerLog::Wake("power button"))
+        );
+        // A key on the host's keyboard wakes it too: sleep turns the
+        // display off and leaves the PC on.
+        sleep(&mut devices);
+        assert!(devices.asleep());
+        assert!(
+            devices
+                .input(Input::Key {
+                    usage: 4,
+                    pressed: true
+                })
+                .is_err(),
+            "no peripheral is attached"
+        );
+        assert!(!devices.asleep(), "an input wakes the SoC");
     }
 }

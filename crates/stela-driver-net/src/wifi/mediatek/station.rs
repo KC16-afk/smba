@@ -144,39 +144,7 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> Radio for Mt7925
     }
 
     fn service(&mut self) -> Result<(), LinkControlError> {
-        // A lost link that recovers is left alone: the recovery owns the
-        // hardware now.
-        if self.recovery.is_some() && self.link.lost() {
-            return Ok(());
-        }
         self.link.service().map(|_| ())
-    }
-
-    fn recoverable(&self) -> bool {
-        self.recovery.is_some()
-    }
-
-    /// `mt7925_mac_reset_work`: a step of the chip reset and bring-up; once
-    /// it completes, the new link replaces the lost one, whose memory the
-    /// reset freed.
-    fn recover(&mut self) -> Result<keeper::Recovery, String> {
-        let address = self.link.mac();
-        let recovery = self
-            .recovery
-            .as_mut()
-            .ok_or_else(|| String::from("MT7925: no recovery"))?;
-        let (link, interface) = match recovery.step(address) {
-            Poll::Pending => return Ok(keeper::Recovery::Pending),
-            Poll::Ready(result) => result?,
-        };
-        let mut old = core::mem::replace(&mut self.link, link);
-        self.interface = interface;
-        // SAFETY: the completed attempt reset the WLAN subsystem and
-        // reprogrammed every ring base, so the old link's firmware and DMA
-        // are gone, and nothing else uses the old link. One that does not
-        // release keeps its memory, as its Drop does.
-        let _ = unsafe { old.release_after_reset() };
-        Ok(keeper::Recovery::Done)
     }
 
     fn take_event(&mut self) -> Option<keeper::Event> {
@@ -205,9 +173,6 @@ impl<I: BarIo, Q: QueueIo, C: 'static, S: PageSource + 'static> Radio for Mt7925
     }
 
     fn stage(&self) -> Stage {
-        if self.link.lost() {
-            return Stage::Lost;
-        }
         match self.link.phase() {
             Phase::Idle => Stage::Idle,
             Phase::ScanCompleted => Stage::Scanned,

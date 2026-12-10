@@ -370,6 +370,12 @@ pub trait Radio: Link {
 const SCAN_BUDGET_US: u64 = 30_000_000;
 /// wpa_supplicant's default `scan_interval` after a scan finds nothing.
 const SCAN_INTERVAL_US: u64 = 5_000_000;
+/// The longest one runtime command of a kept radio waits for its reply, in
+/// microseconds: a radio reports a command past this bound as a timeout and
+/// loses itself, as mt76's `mt76_mcu_send_message` does, where the attach's
+/// longer waits are over. The MediaTek mailbox's runtime bound
+/// (`mediatek::mailbox::RUNTIME_TIMEOUT_US`).
+pub const RUNTIME_COMMAND_TIMEOUT_US: u64 = 50_000;
 /// The delay before reconnecting once the AP drops the association.
 const RECONNECT_US: u64 = 100_000;
 /// wpa_supplicant's 10 s authentication timeout around the handshake.
