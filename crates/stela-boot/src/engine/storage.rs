@@ -2411,6 +2411,7 @@ pub unsafe fn open(
             core::mem::take(&mut devices.pcie_bluetooth),
             root,
         ),
+        audio: core::mem::take(&mut devices.audio),
         gpus: {
             super::gpu::keep_atrm(devices.atrm.take());
             core::mem::take(&mut devices.gpus)
@@ -2763,6 +2764,8 @@ pub struct Opened {
     pub network_account: alloc::vec::Vec<alloc::string::String>,
     /// The host's Bluetooth controller, for the guest's.
     pub bluetooth: Option<super::bluetooth::HostBluetooth>,
+    /// The host's USB audio outputs, for the guest's speaker.
+    pub audio: alloc::vec::Vec<stela_drivers::usb::audio::UsbAudio>,
     /// The display controllers probe left for their own drivers.
     pub gpus: alloc::vec::Vec<stela_drivers::gpu::Adapter>,
     /// Each display controller's ACPI companion path, where probe found one.

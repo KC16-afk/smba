@@ -158,8 +158,10 @@ impl AppleDevices {
             disks,
             network,
             bluetooth,
+            audio,
         } = cables;
-        let extras = usize::from(network.is_some()) + usize::from(bluetooth.is_some());
+        let extras =
+            usize::from(network.is_some()) + usize::from(bluetooth.is_some()) + usize::from(audio);
         if 1 + extras + disks.len() > hub::MAX_PORTS {
             return Err(refuse!("the native hub has seven ports"));
         }
@@ -182,6 +184,7 @@ impl AppleDevices {
                 UsbBluetooth::Host => Hci::new(),
                 UsbBluetooth::Model => Hci::modeled(crate::usb::hci::model::address(self.ecid)),
             }),
+            audio: audio.then(crate::usb::audio::Audio::new),
             disks,
         };
         master.peripheral = Some(Hub::new(attachments, "0001")?);
@@ -268,6 +271,30 @@ impl AppleDevices {
     pub fn bluetooth_status(&mut self) -> Option<(bool, UsbBluetoothCounters)> {
         let hci = self.usb_bluetooth()?;
         Some((hci.up(), hci.counters()))
+    }
+
+    fn usb_audio(&mut self) -> Option<&mut crate::usb::audio::Audio> {
+        self.usb_masters
+            .iter_mut()
+            .find_map(|master| master.peripheral.as_mut()?.ports.audio.as_mut())
+    }
+
+    /// Moves up to `out.len()` stereo frames of the guest's speaker to
+    /// `out`, its mute and volume applied; the number moved. Zero without a
+    /// speaker.
+    pub fn audio_take(&mut self, out: &mut [[i32; crate::usb::audio::CHANNELS]]) -> usize {
+        self.usb_audio().map_or(0, |audio| audio.take(out))
+    }
+
+    /// Whether the guest's speaker has enough new frames that the host
+    /// should play soon; cleared by asking.
+    pub fn audio_due(&mut self) -> bool {
+        self.usb_audio().is_some_and(|audio| audio.take_due())
+    }
+
+    /// Whether the guest selected a streaming setting on its speaker.
+    pub fn audio_streaming(&mut self) -> bool {
+        self.usb_audio().is_some_and(|audio| audio.streaming())
     }
 
     /// Whether the guest has its USB Ethernet link up, and the adapter's

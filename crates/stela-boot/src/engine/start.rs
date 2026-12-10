@@ -1030,6 +1030,7 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
                 host_input,
                 host_usb,
                 host_bluetooth,
+                host_audio,
                 host_network,
                 usb_disks,
                 guest_network,
@@ -1259,6 +1260,7 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
                 host_input,
                 host_usb,
                 host_bluetooth,
+                host_audio,
                 guest_network,
                 host_nor,
                 host_disks,
@@ -1884,6 +1886,7 @@ fn place_devices(
                 disks: placement.usb_disks,
                 network: placement.guest_mac,
                 bluetooth: placement.guest_bluetooth,
+                audio: options.input,
             },
             scanout,
             firmware: &firmware,
@@ -3186,6 +3189,7 @@ struct HostDevices {
     host_input: Option<input::HostInput>,
     host_usb: Option<usb::HostUsb>,
     host_bluetooth: Option<bluetooth::HostBluetooth>,
+    host_audio: Option<audio::HostAudio>,
     host_network: Option<Result<network::Shared>>,
     usb_disks: Vec<alloc::boxed::Box<dyn stela_drivers::block::BlockDevice>>,
     guest_network: Option<network::GuestNetwork>,
@@ -3223,6 +3227,7 @@ fn start_devices(
     let mut fdr_device = None;
     let mut host_usb = None;
     let mut host_bluetooth: Option<bluetooth::HostBluetooth> = None;
+    let mut host_audio: Option<audio::HostAudio> = None;
     let mut rtl8852b = Vec::new();
     let mut network_tried = Vec::new();
     let (services, medium, preboot, host_input, host_network, usb_disks, guest_network, host_disks) =
@@ -3299,8 +3304,12 @@ fn start_devices(
             });
             let owned_writes = disk_writes(handoff);
             let external = options.external_disks.then(|| {
-                stela_soc::machine::UsbCables::disk_ports(options.guest_network, options.input)
-                    .saturating_sub(owned_usb.len())
+                stela_soc::machine::UsbCables::disk_ports(
+                    options.guest_network,
+                    options.input,
+                    options.input,
+                )
+                .saturating_sub(owned_usb.len())
             });
             let root = handoff.root;
             let heap = handoff.heap.physical..handoff.heap.physical + handoff.heap.bytes;
@@ -3387,6 +3396,7 @@ fn start_devices(
                 gpu_ports,
                 usb,
                 bluetooth: host_controller,
+                audio: host_audio_sources,
                 usb_disks,
                 disks,
                 power,
@@ -3407,6 +3417,17 @@ fn start_devices(
                 acpi.retain_power(power);
             }
             rtl8852b = identities;
+            // The guest's speaker plays on the first host USB audio output;
+            // the others are released in the loader's root, where their
+            // endpoints are closed.
+            let mut audio = host_audio_sources.into_iter();
+            host_audio = audio
+                .next()
+                .and_then(|owner| audio::HostAudio::new(owner, root));
+            let rest: Vec<_> = audio.collect();
+            if !rest.is_empty() {
+                network::in_loader_root(root, || drop(rest));
+            }
             // The disks' step ends with what it found before the GPU's
             // begins, which would end it without.
             let count = |count: usize, one: &str, many: &str| {
@@ -3610,6 +3631,7 @@ fn start_devices(
         host_input,
         host_usb,
         host_bluetooth,
+        host_audio,
         host_network,
         usb_disks,
         guest_network,
