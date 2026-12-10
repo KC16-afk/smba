@@ -13,7 +13,6 @@ use crate::wifi::mediatek::{
 };
 use alloc::{alloc::alloc, boxed::Box, vec::Vec};
 use core::alloc::Layout;
-use stela_driver_base::stepped::yield_now;
 
 pub mod remaining;
 
@@ -247,15 +246,14 @@ impl<C: 'static> Execution<C> {
     /// Publish each source request once through the existing
     /// mailbox/DMA/sequence owner. Successful return is raw protocol completion
     /// only; keep the stopped radio and policy resources kept afterward.
-    pub async fn execute<W: QueueIo, F: QueueIo, R: QueueIo>(
+    pub fn execute<W: QueueIo, F: QueueIo, R: QueueIo>(
         &mut self,
         mailbox: &mut Mailbox<W, F, R>,
     ) -> Result<(), Error> {
-        self.execute_timed(mailbox, PCI_TIMEOUT_US).await
+        self.execute_timed(mailbox, PCI_TIMEOUT_US)
     }
 
-    /// A step per request.
-    pub(super) async fn execute_timed<W: QueueIo, F: QueueIo, R: QueueIo>(
+    pub(super) fn execute_timed<W: QueueIo, F: QueueIo, R: QueueIo>(
         &mut self,
         mailbox: &mut Mailbox<W, F, R>,
         timeout_us: u64,
@@ -279,9 +277,7 @@ impl<C: 'static> Execution<C> {
         for (request, body) in state.plan.requests().iter().enumerate() {
             debug_assert_eq!(body.chip(), mailbox.identity.chip);
             let packet = Packet::Clc(mailbox.encoder.encode_clc(body));
-            let executed = mailbox.execute(&packet, timeout_us);
-            yield_now().await;
-            if let Err(failure) = executed {
+            if let Err(failure) = mailbox.execute(&packet, timeout_us) {
                 state.interrupted = mailbox.interrupted_clc_reply.take();
                 return Err(Error::Transport { request, failure });
             }

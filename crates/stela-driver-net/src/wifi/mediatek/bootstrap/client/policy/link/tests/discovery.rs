@@ -10,7 +10,6 @@ use crate::wifi::mediatek::{
     ring::{rx::tests::device_receive, tests::Source},
 };
 use core::sync::atomic::Ordering;
-use stela_driver_base::stepped::block_on;
 
 mod custom_probe;
 
@@ -51,14 +50,13 @@ fn setup(six_capability: bool, six_programmed: bool, flags: u32) -> (TestLink, M
         ],
     );
     // SAFETY: model bootstrap and source policy programming completed.
-    unsafe { block_on(f.controller.initialize_mac()) }.unwrap();
+    unsafe { f.controller.initialize_mac() }.unwrap();
     // SAFETY: the model device, its pages and its domain belong to this test alone; no other
     // driver, worker or DMA touches them.
-    unsafe { block_on(f.controller.start(Band::Ghz5, 36, 5180)) }.unwrap();
+    unsafe { f.controller.start(Band::Ghz5, 36, 5180) }.unwrap();
     // SAFETY: the model device, its pages and its domain belong to this test alone; no other
     // driver, worker or DMA touches them.
-    let interface =
-        unsafe { block_on(f.controller.register_interface(profile().interface)) }.unwrap();
+    let interface = unsafe { f.controller.register_interface(profile().interface) }.unwrap();
     f.model.lock().unwrap().client_execution = true;
     let NativeFixture {
         controller,
@@ -78,7 +76,6 @@ fn setup(six_capability: bool, six_programmed: bool, flags: u32) -> (TestLink, M
         queues,
         memory,
         drops,
-        chip: Chip::Mt7925,
     };
     // It cannot override NIC, CLC, domain or per-channel power.
     let client = ManagedClient::new(client, three_band_country(), Environment::Indoor).unwrap();

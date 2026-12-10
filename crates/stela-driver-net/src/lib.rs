@@ -131,8 +131,7 @@ pub trait Link {
     }
     /// How long after its start the link may take to report carrier before
     /// a missing one means no cable or no network. The default is a wired
-    /// PHY's; a kept Wi-Fi station takes [`WIFI_CARRIER_WAIT_US`], and a
-    /// station waits for its scan, join and handshake.
+    /// PHY's; a kept Wi-Fi station takes [`WIFI_CARRIER_WAIT_US`].
     fn carrier_wait_us(&self) -> u64 {
         WIRED_CARRIER_WAIT_US
     }
@@ -177,13 +176,6 @@ pub trait Link {
     /// interrupt, ring and receive counts), with no address in it; None
     /// where the driver keeps no such state.
     fn diagnostic(&mut self) -> Option<String> {
-        None
-    }
-    /// The next one-time diagnostic the adapter wants logged while it runs,
-    /// such as an operation it declines or a connection attempt that
-    /// failed; each is given once, and none is an error. Problems found
-    /// while attaching stay with the probe's warnings.
-    fn take_diagnostic(&mut self) -> Option<String> {
         None
     }
 }

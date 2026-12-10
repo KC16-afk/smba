@@ -302,11 +302,7 @@ pub(in crate::wifi::mediatek::bootstrap::client) fn inputs_akm_cipher(
         10,
         replace_rsn(join.request.elements(), &selected),
         local.capabilities().clone(),
-        if local.capabilities().eht().is_some() {
-            Mode::Eht
-        } else {
-            Mode::He
-        },
+        Mode::Eht,
         Width::Mhz80,
     )
     .unwrap();
