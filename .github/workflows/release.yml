@@ -242,16 +242,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # glibc 2.35: Ubuntu 22.04, Debian 12, Fedora 36 and newer.
-          - os: ubuntu-22.04
-            platform: linux-x86_64
-            targets: x86_64-unknown-linux-gnu
+          # Windows only: the fork makes the PC stick from stela.exe. The
+          # Linux and macOS jobs still build the EFI image and Stela.app it
+          # embeds; only the Windows client is packaged.
           - os: windows-2025
             platform: windows-x86_64
             targets: x86_64-pc-windows-msvc
-          - os: macos-26
-            platform: macos-universal
-            targets: aarch64-apple-darwin x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -377,7 +373,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           count="$(ls dist | wc -l)"
-          [[ "$count" == 4 ]] || { echo "::error::expected 3 archives and the source, found $count: $(ls dist)"; exit 1; }
+          [[ "$count" == 2 ]] || { echo "::error::expected the Windows archive and the source, found $count: $(ls dist)"; exit 1; }
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
           # The template's Changes section is empty: it is written by hand
           # on the published release.
