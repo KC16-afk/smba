@@ -34,7 +34,7 @@ and supports the Metal3 and Apple7 GPU families.
 | Disk | NVMe, or SATA in AHCI mode. 60 GB or more for macOS: a GPT partition or a whole disk to erase. |
 | USB stick | 8 GB for the Online installer, 32 GB for the Offline installer. |
 | Ethernet | Intel I225, I226, I210, I211, I350, 82574L, 82575, 82576, 82579, 82580, I217, I218, I219.<br>Realtek RTL8111, RTL8168, RTL8169, RTL8411, RTL8125, RTL8126, Killer E2600, E3000.<br>Broadcom BCM5720, BCM5761, BCM5762.<br>Aquantia AQC100, AQC107, AQC108, AQC109, AQC111, AQC112, AQC113, AQC114, AQC115C, AQC116C.<br>Qualcomm Atheros AR8131, AR8132, AR8151, AR8152, AR8161, AR8162, AR8171, AR8172, Killer E2200, E2400, E2500.<br>USB: Realtek RTL8152, RTL8153, RTL8156, ASIX AX88179, AX88178A, AX88772, CDC ECM and NCM. |
-| Wi-Fi | With `--wifi SSID` (Intel): AX200, AX201, AX210, AX211, BE200, BE201, and the 9000-series and other `iwlwifi` PCIe parts the driver lists.<br>MediaTek MT7921 and MT7922 (`mt7921e`), MT7925 (`mt7925e`), MT7996 (`mt7996e`).<br>Realtek RTL8821CE, RTL8822CE/BE, RTL8852BE/BTE (`rtw88`/`rtw89`). |
+| Wi-Fi | Optional, `--wifi SSID` (Ethernet needs none). Intel AX200, AX201, AX210, AX211, BE200, BE201 and other `iwlwifi` PCIe parts; MediaTek MT7925 and MT7996; Realtek RTL8822C and RTL8852BE. |
 | Bluetooth | USB and PCIe controllers bridged to the guest, including Intel AX200/AX201/AX210/AX211/BE200 Bluetooth, Realtek RTL8761BU/8822B/8852BU and MediaTek USB parts, with the chip's firmware and configuration bundled. |
 | Audio | Intel HDA codecs (Realtek ALC2xx/ALC3xx, Cirrus, Conexant, IDT/SigmaTel) and HDMI/DisplayPort audio through the GPU, AMD ACP 6.x/7.x and Renoir, Intel DSP/SOF topologies, and USB Audio Class 1/2/3 devices. |
 | Sleep | Sleep turns the display off and parks the guest while the PC stays on; the power button, a key or the pointer wakes it. There is no S3-powered sleep yet. |
@@ -43,13 +43,21 @@ and supports the Metal3 and Apple7 GPU families.
 
 ## Install
 
-1. Download `stela` from the
-   [releases page](https://github.com/tylertms/Stela/releases).
+1. Download `stela` from this fork's
+   [releases page](https://github.com/KC16-afk/smba/releases).
 2. Run `sudo ./stela` (Linux, macOS) or double-click `stela.exe`
    (Windows).
 3. Choose the USB stick and the installer, then confirm. This erases the USB
-   stick.
+   stick. A wired Ethernet connection needs no setup: any of the chips in the
+   table above works from the first boot. Wi-Fi is optional; when the wizard
+   asks, pick a network and type its passphrase (or give `--wifi "SSID"`).
 4. Boot the PC from the USB stick.
+
+## Sleep
+
+Sleeping macOS turns the display off and parks the guest; the PC stays on.
+The power button, a key or a pointer wakes it. There is no S3-powered sleep
+yet.
 
 ## Update
 
