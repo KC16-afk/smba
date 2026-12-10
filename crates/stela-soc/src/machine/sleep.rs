@@ -222,6 +222,7 @@ mod tests {
     use super::*;
     use crate::{rtkit::Endpoint, smc, spmi::SpmiSlave, wake};
     use alloc::vec::Vec;
+    use stela_drivers::input::Input;
     use stela_engine::machine::engine::Devices;
     use stela_soc_data::board::SmcController;
     use stela_soc_data::smc::WakeBits;
