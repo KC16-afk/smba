@@ -3417,16 +3417,25 @@ fn start_devices(
                 acpi.retain_power(power);
             }
             rtl8852b = identities;
-            // The guest's speaker plays on the first host USB audio output;
-            // the others are released in the loader's root, where their
-            // endpoints are closed.
-            let mut audio = host_audio_sources.into_iter();
-            host_audio = audio
-                .next()
-                .and_then(|owner| audio::HostAudio::new(owner, root));
-            let rest: Vec<_> = audio.collect();
+            // The guest's speaker plays on the first host USB audio output
+            // with a 48 kHz playback format; the others are released in the
+            // loader's root, where their endpoints are closed.
+            let mut owners = host_audio_sources.into_iter();
+            for owner in owners.by_ref() {
+                host_audio = audio::HostAudio::new(owner, root);
+                if host_audio.is_some() {
+                    break;
+                }
+            }
+            let rest: Vec<_> = owners.collect();
             if !rest.is_empty() {
                 network::in_loader_root(root, || drop(rest));
+            }
+            if host_audio.is_none() && options.input {
+                output::arguments(format_args!(
+                    "AUDIO no host USB audio output with 48 kHz playback: the guest's speaker \
+                     stays silent; plug a USB speaker or headset in before boot\n"
+                ));
             }
             // The disks' step ends with what it found before the GPU's
             // begins, which would end it without.

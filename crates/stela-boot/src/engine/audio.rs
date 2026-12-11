@@ -39,8 +39,9 @@ pub(super) struct HostAudio {
 }
 
 impl HostAudio {
-    /// The sink for `owner`, or none when no playback format runs at
-    /// 48 kHz: the guest's speaker then has no host output.
+    /// The sink for `owner`, or none when the device offers no 48 kHz
+    /// playback format: the next host audio device is tried, and the
+    /// guest's speaker stays silent when none fits.
     pub(super) fn new(owner: UsbAudio, root: u64) -> Option<Self> {
         let mut made = None;
         network::in_loader_root(root, || made = Sink::new(owner));
@@ -53,10 +54,10 @@ impl HostAudio {
             }
             None => {
                 output::arguments(format_args!(
-                    "AUDIO the host's USB audio device has no 48 kHz playback format: the \
-                     guest's speaker stays silent\n"
+                    "AUDIO a host USB audio device has no 48 kHz playback format; the next \
+                     output is tried\n"
                 ));
-                None
+                return None;
             }
         };
         Some(Self {
