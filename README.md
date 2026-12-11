@@ -27,7 +27,7 @@ and supports the Metal3 and Apple7 GPU families.
 
 | Part | Requirement |
 |---|---|
-| CPU | Intel or AMD x86-64-v2 (Intel Nehalem, AMD Bulldozer or newer). AVX2 and AVX-512 are used when present. |
+| CPU | Intel or AMD x86-64-v3 (Intel Haswell, AMD Excavator or newer): this build's host code uses AVX2/FMA/BMI2. |
 | Memory | 8 GB or more. |
 | Firmware | 64-bit UEFI with Secure Boot off. |
 | GPU | NVIDIA GeForce GTX 16 or RTX 20, 30, 40 or 50 series. |
