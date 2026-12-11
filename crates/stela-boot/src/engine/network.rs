@@ -1052,20 +1052,32 @@ const RECEIVE_BURST: usize = 256;
 
 impl GuestNetwork {
     /// The first adapter left in `links` with carrier now, else the first
-    /// one left. The mount's own client, when it runs, has taken its adapter
-    /// first ([`HostNetwork::open`]), so the guest never takes the only
-    /// adapter with a cable from an install.
-    pub fn open(links: &mut Links) -> Result<Self> {
+    /// one left, or with `prefer_wireless` the first Wi-Fi station left (its
+    /// keeper associates as the guest's turns receive from it), else the
+    /// same order. The mount's own client, when it runs, has taken its
+    /// adapter first ([`HostNetwork::open`]), so the guest never takes the
+    /// only adapter with a cable from an install.
+    pub fn open(links: &mut Links, prefer_wireless: bool) -> Result<Self> {
         if links.devices.is_empty() {
             return Err(refuse!(
                 "the guest network needs a host network adapter of its own; none is left"
             ));
         }
-        let index = links
-            .carriers()
-            .iter()
-            .position(|&carrier| carrier)
-            .unwrap_or(0);
+        let wireless = prefer_wireless
+            .then(|| {
+                links
+                    .devices
+                    .iter()
+                    .position(stela_drivers::probe::Adapter::wireless)
+            })
+            .flatten();
+        let index = wireless.unwrap_or_else(|| {
+            links
+                .carriers()
+                .iter()
+                .position(|&carrier| carrier)
+                .unwrap_or(0)
+        });
         let device = links.devices.remove(index);
         output::arguments(format_args!(
             "GUEST NETWORK adapter {} mac={}\n",
