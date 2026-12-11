@@ -276,6 +276,10 @@ pub struct System {
     /// Cable the native USB keyboard and pointer to the last USB-C
     /// controller and feed it the host's virtio-input devices (`--input`).
     pub input: bool,
+    /// Give the guest this computer's Bluetooth controller instead of the
+    /// modeled Apple module with no radio (`--bluetooth-host`,
+    /// experimental: the guest may fail to bring it up).
+    pub bluetooth_host: bool,
     /// Explicit native executors and guest PEs (`--native-cores N`), one per
     /// logical processor; SMT siblings count after every physical core.
     pub native_cores: Option<usize>,
@@ -416,6 +420,7 @@ impl Default for System {
             survey: false,
             idle_skip: false,
             input: false,
+            bluetooth_host: false,
             native_cores: None,
             guest_pes: None,
             display_size: None,
@@ -916,6 +921,7 @@ impl fmt::Display for System {
         line.value(IPV4_GATEWAY, self.ipv4_gateway)?;
         line.value(DNS, (!self.dns.is_empty()).then(|| Servers(&self.dns)))?;
         line.flag("--input", self.input)?;
+        line.flag("--bluetooth-host", self.bluetooth_host)?;
         line.flag("--idle-skip", self.idle_skip)?;
         line.flag("--survey", self.survey)?;
         line.flag("--sep-observe", self.sep_observe)?;

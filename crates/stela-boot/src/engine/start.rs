@@ -3504,14 +3504,26 @@ fn start_devices(
             // vendor commands and replies, which BlueTool's chip boot and
             // bluetoothd's bring-up do not take. It is released in the
             // loader's root by its drop. The log says so once.
-            if let Some(line) = stela_boot_core::guest_bluetooth::model_line(
-                host_controller.is_some(),
-                options.input,
-            ) {
-                output::arguments(format_args!("{line}"));
-                host_bluetooth = Some(bluetooth::HostBluetooth::modeled(handoff.root));
+            //
+            // `--bluetooth-host` lends the host controller instead, for a
+            // controller whose firmware Stela starts before the guest; this
+            // is experimental and the guest may not bring it up.
+            if options.bluetooth_host && host_controller.is_some() {
+                output::arguments(format_args!(
+                    "BLUETOOTH the guest uses this computer's controller \
+                     (--bluetooth-host, experimental)\n"
+                ));
+                host_bluetooth = host_controller;
+            } else {
+                if let Some(line) = stela_boot_core::guest_bluetooth::model_line(
+                    host_controller.is_some(),
+                    options.input,
+                ) {
+                    output::arguments(format_args!("{line}"));
+                    host_bluetooth = Some(bluetooth::HostBluetooth::modeled(handoff.root));
+                }
+                drop(host_controller);
             }
-            drop(host_controller);
             // With no adapter started, the screen names each one found and
             // why it stayed off, before the steps that need one say so.
             if links.devices.is_empty() && (wants_network || options.guest_network) {
