@@ -83,11 +83,9 @@ pub(crate) struct Counter {
     owned: Owner,
     base: usize,
     geometry: Geometry,
-    #[cfg(feature = "diagnostics")]
     started: bool,
     closing: bool,
     retired: bool,
-    #[cfg(feature = "diagnostics")]
     original_config: u32,
 }
 impl Counter {
@@ -148,11 +146,9 @@ impl Counter {
             owned,
             base,
             geometry,
-            #[cfg(feature = "diagnostics")]
             started,
             closing: false,
             retired: false,
-            #[cfg(feature = "diagnostics")]
             original_config,
         };
         if started {
