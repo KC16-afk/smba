@@ -9,7 +9,12 @@ use crate::{
     bus::{
         dma::{DomainAllocator, mapping::DmaDomain},
         mmio::owned::{CacheAttribute, Mapping, Protection},
-        pci::{Address, Bar, ConfigSpace, Function, msix::MappedBar, owned::OwnedConfig},
+        pci::{
+            Address, Bar, ConfigSpace, Function,
+            msix::MappedBar,
+            owned::OwnedConfig,
+            requester::preparation::{Attachment, BoundRequester, PreparingRequester},
+        },
         vmd,
     },
     net::{
@@ -237,11 +242,22 @@ fn mediatek_identity<C: ConfigSpace>(
     })
 }
 
-/// A function claimed from the mount, before any device effect.
+/// A Wi-Fi function prepared from the mount, before its firmware engines
+/// are stopped: the original configuration/root owner, the timer its power
+/// and reset waits use, and the BARs read while it is stopped.
 struct Claimed {
+    requester: PreparingRequester,
+    timer: Rc<dyn crate::bus::pci::power::Timer>,
+    bars: [Option<Bar>; 6],
+}
+
+/// A Wi-Fi function whose firmware engines a function-level reset stopped,
+/// with its own DMA domain bound: the state a driver may enable Bus Master
+/// and load firmware in. The attachment keeps the domain's binding alive.
+struct Quiesced {
     function: Function<OwnedConfig>,
     domain: Arc<dyn DmaDomain>,
-    bars: [Option<Bar>; 6],
+    attachment: Attachment,
 }
 
 #[expect(
@@ -249,30 +265,75 @@ struct Claimed {
     reason = "The shared error preserves exact source and cleanup causes without allocating on propagation."
 )]
 fn claim(services: &dyn NativeServices, address: Address) -> Result<Claimed, Failure> {
-    // The Wi-Fi drivers set Bus Master before they reset their engines, so
-    // they produce no quiescence receipt yet: the function stays unmastered,
-    // and the seal refuses that write.
-    let requester = super::services::claim_unmastered(services, address)
+    let mut requester = services
+        .prepare_requester(address)
         .map_err(|error| (Error::Native(error), None))?;
-    let (requester, binding) = match requester.into_dma_binding() {
-        Ok(value) => value,
-        Err((error, owner)) => {
-            return Err(keep_error(Error::Native(ServiceError::Claim(error)), owner));
-        }
-    };
-    let domain = match services.domain(binding) {
-        Ok(domain) => domain,
+    let timer = match services.minimum_delay() {
+        Ok(timer) => timer,
         Err(error) => return Err(keep_error(Error::Native(error), requester)),
     };
-    let mut function = requester.into_function();
-    let bars = match function.bars() {
+    // The mount parked the function, so a D3hot function's BARs may read
+    // clear. Bring it to D0 before reading or sizing them; memory decoding
+    // and Bus Master stay as the mount left them, sealed off.
+    if let Err(error) = requester.function_mut().power_up(&*timer) {
+        return Err(keep_error(Error::Device(error), requester));
+    }
+    let bars = match requester.function_mut().bars() {
         Ok(bars) => bars,
-        Err(error) => return Err(keep_error(error, (function, domain))),
+        Err(error) => return Err(keep_error(error, requester)),
     };
     Ok(Claimed {
-        function,
-        domain,
+        requester,
+        timer,
         bars,
+    })
+}
+
+/// Stop the firmware engines the device start left running and bind this
+/// driver's DMA domain, as Linux's `pci_reset_function` before a probe.
+/// The function-level reset (FLR, else D3hot-to-D0) is the stop; the bus
+/// above it is reset where the function offers neither. Bus Master stays
+/// sealed through both, and finalization releases the seal without setting
+/// it: the caller enables it after the new domain is bound.
+fn quiesce(claimed: Claimed) -> Result<Quiesced, Failure> {
+    let Claimed {
+        mut requester,
+        timer,
+        ..
+    } = claimed;
+    let stopped = (|| -> Result<(), crate::block::BlockError> {
+        requester.function_mut().power_up(&*timer)?;
+        requester.function_mut().enable_polled_decode()?;
+        let method = requester.function_mut().reset(&*timer)?;
+        if method.is_none() {
+            requester.reset_bus(&*timer)?;
+        }
+        requester.function_mut().power_up(&*timer)?;
+        Ok(())
+    })();
+    if let Err(error) = stopped {
+        return Err(keep_error(Error::Device(error), requester));
+    }
+    // SAFETY: the function-level or bus reset above stopped every firmware
+    // engine; no firmware, IRQ or worker user of this owner exists, the
+    // original configuration/BARs/DMA backing stay kept, and finalization
+    // drains the original root before binding the new domain.
+    let receipt = unsafe { requester.acknowledge_quiescence() };
+    let BoundRequester {
+        requester,
+        attachment,
+    } = match receipt.finalize() {
+        Ok(bound) => bound,
+        Err(failure) => {
+            let error = Error::Preparation(failure.error);
+            return Err((error, Some(Box::new(failure))));
+        }
+    };
+    let domain = attachment.domain();
+    Ok(Quiesced {
+        function: requester.into_function(),
+        domain,
+        attachment,
     })
 }
 
@@ -514,8 +575,9 @@ pub type IntelWifi = wifi::intel::link::Station<
     wifi::intel::radio::bios::service::native::NativeBios,
 >;
 
-/// The owners an MT7925 station keeps: its claimed function and BAR0.
-pub type MediatekOwner = (Function<OwnedConfig>, Mapping);
+/// The owners an MT7925 station keeps: its claimed function, DMA binding and
+/// BAR0.
+pub type MediatekOwner = (Function<OwnedConfig>, Attachment, Mapping);
 
 /// An MT7925 station over its owned function and BAR0.
 pub type MediatekWifi = mediatek::station::Wifi<MediatekOwner>;
@@ -536,18 +598,14 @@ pub(super) unsafe fn mediatek_wifi(
     completion: Option<crate::bus::irq::MsiMessage>,
     mut inputs: mediatek::attach::Inputs,
 ) -> Result<Located<mediatek::attach::Attached<MediatekOwner>>, Failure> {
-    let Claimed {
-        mut function,
-        domain,
-        bars,
-    } = claim(services, address)?;
-    let pci = match mediatek_identity(&mut function) {
+    let mut claimed = claim(services, address)?;
+    let pci = match mediatek_identity(claimed.requester.function_mut()) {
         Ok(pci) => pci,
-        Err(error) => return Err(keep_error(error, (function, domain))),
+        Err(error) => return Err(keep_error(error, claimed.requester)),
     };
-    let registers = match map(services, address, &bars, 0) {
+    let registers = match map(services, address, &claimed.bars, 0) {
         Ok(registers) => registers,
-        Err(error) => return Err(keep_error(Error::Native(error), (function, domain))),
+        Err(error) => return Err(keep_error(Error::Native(error), claimed.requester)),
     };
     let (base, bytes) = match registers
         .bytes()
@@ -557,9 +615,17 @@ pub(super) unsafe fn mediatek_wifi(
         Err(error) => {
             return Err(keep_error(
                 Error::Native(ServiceError::Mapping(error)),
-                (function, domain, registers),
+                (claimed.requester, registers),
             ));
         }
+    };
+    let Quiesced {
+        mut function,
+        domain,
+        attachment,
+    } = match quiesce(claimed) {
+        Ok(quiesced) => quiesced,
+        Err(failure) => return Err(failure),
     };
     let configured = (|| -> Result<bool, Error> {
         let interrupt = function.interrupts()?.msi;
@@ -574,13 +640,15 @@ pub(super) unsafe fn mediatek_wifi(
     })();
     inputs.vector = match configured {
         Ok(vector) => vector,
-        Err(error) => return Err(keep_error(error, (function, domain, registers))),
+        Err(error) => {
+            return Err(keep_error(error, (function, domain, attachment, registers)));
+        }
     };
     #[expect(
         clippy::arc_with_non_send_sync,
         reason = "The serialized BAR and queue retainers require Arc<dyn Any>; this PCI custody remains !Send and !Sync."
     )]
-    let owner = Arc::new((function, registers));
+    let owner = Arc::new((function, attachment, registers));
     let kept = Box::new(owner.clone()) as Box<dyn Any>;
     // SAFETY: the mount claimed the stopped function, mapped its BAR0
     // uncached and supplied an isolating domain; `owner` keeps the function
@@ -905,11 +973,7 @@ pub(super) unsafe fn realtek_wifi(
     completion: Option<crate::bus::irq::MsiMessage>,
     mut inputs: realtek_wifi::attach::Inputs,
 ) -> Result<Located<RealtekWifi>, Failure> {
-    let Claimed {
-        mut function,
-        domain,
-        bars,
-    } = claim(services, address)?;
+    let mut claimed = claim(services, address)?;
     let RealtekWindow {
         registers,
         base,
@@ -919,9 +983,22 @@ pub(super) unsafe fn realtek_wifi(
         pci_revision,
         msi,
         ..
-    } = match realtek_window(services, address, &mut function, &bars) {
+    } = match realtek_window(
+        services,
+        address,
+        claimed.requester.function_mut(),
+        &claimed.bars,
+    ) {
         Ok(window) => window,
-        Err((error, mapping)) => return Err(keep_error(error, (function, domain, mapping))),
+        Err((error, mapping)) => return Err(keep_error(error, (claimed.requester, mapping))),
+    };
+    let Quiesced {
+        mut function,
+        domain,
+        attachment,
+    } = match quiesce(claimed) {
+        Ok(quiesced) => quiesced,
+        Err(failure) => return Err(failure),
     };
     let configured = (|| -> Result<_, Error> {
         let link_control = crate::bus::pci::link_control_word(&function)?;
@@ -937,7 +1014,9 @@ pub(super) unsafe fn realtek_wifi(
     })();
     let (link_control, vector) = match configured {
         Ok(configured) => configured,
-        Err(error) => return Err(keep_error(error, (function, domain, registers))),
+        Err(error) => {
+            return Err(keep_error(error, (function, domain, attachment, registers)));
+        }
     };
     inputs.link_control = link_control;
     inputs.vector = vector;
@@ -954,7 +1033,7 @@ pub(super) unsafe fn realtek_wifi(
         clippy::arc_with_non_send_sync,
         reason = "The serialized Realtek backend retains Arc<dyn Any>; this PCI custody remains !Send and !Sync."
     )]
-    let owner: Arc<dyn Any> = Arc::new((function, registers));
+    let owner: Arc<dyn Any> = Arc::new((function, attachment, registers));
     let kept = Box::new(owner.clone()) as Box<dyn Any>;
     // SAFETY: the mount claimed the stopped function, mapped its BAR2 uncached
     // and supplied an isolating domain; `owner` keeps the function and mapping,
@@ -989,23 +1068,27 @@ pub(super) unsafe fn intel_wifi<B: wifi::intel::radio::bios::service::BiosIo>(
         .minimum_delay()
         .map_err(|error| (Error::Native(error), None))?;
     use wifi::intel::attach::{AttachError, Pci, attach};
-    let Claimed {
-        mut function,
-        domain,
-        bars,
-    } = claim(services, address)?;
-    let registers = match map(services, address, &bars, 0) {
+    let mut claimed = claim(services, address)?;
+    let registers = match map(services, address, &claimed.bars, 0) {
         Ok(registers) => registers,
-        Err(error) => return Err(keep_error(Error::Native(error), (function, domain))),
+        Err(error) => return Err(keep_error(Error::Native(error), claimed.requester)),
     };
     let window = match registers.address(0, 16384) {
         Ok(window) => window,
         Err(error) => {
             return Err(keep_error(
                 Error::Native(ServiceError::Mapping(error)),
-                (function, domain, registers),
+                (claimed.requester, registers),
             ));
         }
+    };
+    let Quiesced {
+        mut function,
+        domain,
+        attachment,
+    } = match quiesce(claimed) {
+        Ok(quiesced) => quiesced,
+        Err(failure) => return Err(failure),
     };
     let configured = (|| -> Result<_, Error> {
         let vendor = function.vendor;
@@ -1050,11 +1133,14 @@ pub(super) unsafe fn intel_wifi<B: wifi::intel::radio::bios::service::BiosIo>(
     })();
     let (pci, vector) = match configured {
         Ok(configured) => configured,
-        Err(error) => return Err(keep_error(error, (function, domain, registers))),
+        Err(error) => {
+            return Err(keep_error(error, (function, domain, attachment, registers)));
+        }
     };
     let owner: Rc<dyn wifi::intel::boot::FunctionOwner> = Rc::new(IntelOwner {
         function: RefCell::new(function),
         _registers: registers,
+        _attachment: attachment,
         vector,
         minimum: minimum.clone(),
     });
@@ -1104,6 +1190,7 @@ impl IntelVector {
 struct IntelOwner {
     function: RefCell<Function<OwnedConfig>>,
     _registers: Mapping,
+    _attachment: Attachment,
     vector: Option<IntelVector>,
     minimum: Rc<dyn crate::bus::pci::power::Timer>,
 }

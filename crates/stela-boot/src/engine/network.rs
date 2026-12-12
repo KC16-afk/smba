@@ -1068,7 +1068,13 @@ impl GuestNetwork {
                 links
                     .devices
                     .iter()
-                    .position(stela_drivers::probe::Adapter::wireless)
+                    .position(stela_drivers::probe::Adapter::preferred_wireless)
+                    .or_else(|| {
+                        links
+                            .devices
+                            .iter()
+                            .position(stela_drivers::probe::Adapter::wireless)
+                    })
             })
             .flatten();
         let index = wireless.unwrap_or_else(|| {

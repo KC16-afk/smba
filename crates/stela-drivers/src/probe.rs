@@ -376,6 +376,12 @@ impl Adapter {
         self.radio().is_some()
     }
 
+    /// Whether the adapter is an Intel Wi-Fi station: the radio this tree
+    /// gives the guest first when a boot names a network.
+    pub fn preferred_wireless(&self) -> bool {
+        self.radio() == Some(native::Kind::IntelWifi)
+    }
+
     /// The association of an RTL8852BE station whose port is open: the
     /// network, the AP, its AID and the suites, for the Wi-Fi check.
     pub fn associated(&self) -> Option<net::wifi::connection::keeper::Association> {
