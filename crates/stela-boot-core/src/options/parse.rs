@@ -211,6 +211,7 @@ impl ParseState<'_> {
                 let mode = AudioCheck::parse(value().ok_or(Error::MissingAudioMode)?)?;
                 options.audio_check = Some(mode);
             }
+            "--audio-hda" => options.audio_hda = true,
             "--audio-own-hpet" => {
                 flag(&mut options.audio_own_hpet, Error::DuplicateAudioHpet)?;
             }

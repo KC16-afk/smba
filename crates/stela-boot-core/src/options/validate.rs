@@ -8,7 +8,10 @@ pub(super) fn system(options: &System) -> Result<(), Error> {
     install(options)?;
     boot_selection(options)?;
     dram(options)?;
-    if options.audio_own_hpet && options.audio_check.is_none() {
+    if options.audio_own_hpet && options.audio_check.is_none() && !options.audio_hda {
+        return Err(Error::Constraint(Constraint::AudioHpetDependency));
+    }
+    if options.audio_hda && !options.audio_own_hpet {
         return Err(Error::Constraint(Constraint::AudioHpetDependency));
     }
     if options.native_pci_own_ioapic

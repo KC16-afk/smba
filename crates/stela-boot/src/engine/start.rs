@@ -485,8 +485,7 @@ fn open_host(
         .chain(options.restore_source.iter())
         .chain(options.nor.iter().filter(|_| !state_in_storage))
         .collect();
-    #[cfg(feature = "diagnostics")]
-    if options.audio_check.is_some() && !options.audio_own_hpet {
+    if (options.audio_check.is_some() || options.audio_hda) && !options.audio_own_hpet {
         output::fatal("the audio check requires an explicit --audio-own-hpet handoff");
     }
     let InstalledHost {
@@ -2586,7 +2585,6 @@ struct Platform {
 /// The post-EBS diagnostic exclusively owns the conventional HDA controller
 /// and entire original HPET, including firmware/SMM, reset and comparator
 /// exclusion. It runs on the installed BSP before APs or other drivers start.
-#[cfg(feature = "diagnostics")]
 unsafe fn check_audio(
     handoff: &'static Handoff,
     owner: &mut host::HostOwner,
@@ -2812,7 +2810,6 @@ fn start_platform(
         })
         .ok()
         .map(|source| &*alloc::boxed::Box::leak(alloc::boxed::Box::new(source)));
-    #[cfg(feature = "diagnostics")]
     if let Some(mode) = options.audio_check {
         let source =
             native_mmio.unwrap_or_else(|| output::fatal("audio HPET aperture unavailable"));
@@ -2821,6 +2818,22 @@ fn start_platform(
         unsafe { check_audio(handoff, host_owner, source, mode) }.unwrap_or_else(|error| {
             output::arguments(format_args!("AUDIO CHECK failed: {error}\n"));
             output::fatal(format_args!("the audio check failed: {error}"))
+        });
+    } else if options.audio_hda {
+        let source =
+            native_mmio.unwrap_or_else(|| output::fatal("audio HPET aperture unavailable"));
+        // SAFETY: the entry checked the explicit HPET handoff; the sole BSP
+        // owns it before other devices. The report changes no audio state.
+        unsafe {
+            check_audio(
+                handoff,
+                host_owner,
+                source,
+                stela_boot_core::options::AudioCheck::Report,
+            )
+        }
+        .unwrap_or_else(|error| {
+            output::arguments(format_args!("AUDIO HDA report failed: {error}\n"));
         });
     }
     // Without an invariant TSC the HPET is the drivers' minimum delays and
@@ -3273,8 +3286,7 @@ fn start_devices(
             storage_handoff.network = host::network_signal(bsp_apic);
             // A disk step given up to another core's hold wakes it too.
             storage::ring_owed_steps_at(bsp_apic);
-            #[cfg(feature = "diagnostics")]
-            if options.audio_check.is_some() {
+            if options.audio_check.is_some() || options.audio_hda {
                 // The audio check keeps the final slice even after shutdown.
                 storage_handoff.dma.end -= crate::audio_check::DMA_BYTES;
             }

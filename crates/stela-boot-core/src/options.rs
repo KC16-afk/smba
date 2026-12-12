@@ -66,14 +66,17 @@ pub enum AudioCheck {
     Duplex,
     TransportPlayback,
     TransportDuplex,
+    /// Enumerate the codec's output pins and converter routes, then retire.
+    Report,
 }
 
 impl AudioCheck {
-    const NAMES: [(&'static str, Self); 4] = [
+    const NAMES: [(&'static str, Self); 5] = [
         ("playback", Self::Playback),
         ("duplex", Self::Duplex),
         ("transport-playback", Self::TransportPlayback),
         ("transport-duplex", Self::TransportDuplex),
+        ("report", Self::Report),
     ];
 
     pub fn parse(value: &str) -> Result<Self, Error> {
@@ -333,6 +336,10 @@ pub struct System {
     pub audio_check: Option<AudioCheck>,
     /// Explicit whole-controller handoff for the audio check's physical clock.
     pub audio_own_hpet: bool,
+    /// Report the board codec's output pins and routes at boot, then retire
+    /// the controller, so continuous analog playback can be planned
+    /// (--audio-hda; needs --audio-own-hpet, changes no audio state).
+    pub audio_hda: bool,
     /// Exclusive handoff of the original IOAPICs through shutdown.
     pub native_pci_own_ioapic: bool,
     /// Whole host disks, by serial, that the guest sees as USB mass
@@ -439,6 +446,7 @@ impl Default for System {
             wifi_check_ser: false,
             audio_check: None,
             audio_own_hpet: false,
+            audio_hda: false,
             native_pci_own_ioapic: false,
             usb_storage: Vec::new(),
             usb4_approved: Vec::new(),
@@ -950,6 +958,7 @@ impl fmt::Display for System {
         line.flag(WIFI_CHECK_SER, self.wifi_check_ser)?;
         line.value("--audio-check", self.audio_check.map(AudioCheck::name))?;
         line.flag("--audio-own-hpet", self.audio_own_hpet)?;
+        line.flag("--audio-hda", self.audio_hda)?;
         line.flag("--native-pci-own-ioapic", self.native_pci_own_ioapic)?;
         if self.dram_explicit {
             line.value("--dram-base", Some(Hex(self.dram_base)))?;
