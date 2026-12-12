@@ -8,7 +8,10 @@ pub(super) fn system(options: &System) -> Result<(), Error> {
     install(options)?;
     boot_selection(options)?;
     dram(options)?;
-    if options.audio_own_hpet && options.audio_check.is_none() {
+    if options.audio_own_hpet && options.audio_check.is_none() && !options.audio_hda {
+        return Err(Error::Constraint(Constraint::AudioHpetDependency));
+    }
+    if options.audio_hda && !options.audio_own_hpet {
         return Err(Error::Constraint(Constraint::AudioHpetDependency));
     }
     if options.native_pci_own_ioapic
@@ -43,8 +46,18 @@ fn restore(options: &System) -> Result<(), Error> {
 }
 
 fn wifi(options: &System) -> Result<(), Error> {
-    if options.ssid.is_none() && (options.wifi_key.is_some() || options.wifi_country.is_some()) {
+    // The probe touches a Wi-Fi function only given a network, so the
+    // Wi-Fi check needs one too.
+    if options.ssid.is_none()
+        && (options.wifi_key.is_some() || options.wifi_country.is_some() || options.wifi_check)
+    {
         return Err(Error::Constraint(Constraint::WifiDependency));
+    }
+    if options.wifi_check_channel.is_some() && !options.wifi_check {
+        return Err(Error::Constraint(Constraint::WifiCheckChannelDependency));
+    }
+    if options.wifi_check_ser && !options.wifi_check {
+        return Err(Error::Constraint(Constraint::WifiCheckSerDependency));
     }
     Ok(())
 }

@@ -48,8 +48,9 @@ fn from_disk(
     // exit, so this gives `DEBUG_ACK_SECONDS`, well inside the watchdog
     // mechanism a panic arms (`guest_timeouts`). Machine timeout boot-args are in picoseconds
     // (osfmk/kern/startup.h), converted to ticks only when overridden.
-    // System sleep is not modeled, so `noidle` stops the idle timer that
-    // would ask for it.
+    // System sleep parks the guest and turns the display off while the PC
+    // stays on; the power button, a key or the pointer wakes it (`sleep`).
+    // XNU's idle timer may therefore sleep the system, as a Mac's does.
     // The guest's Bluetooth controller is a USB function on the native hub
     // (`stela_soc::usb::hci`), so the tree says the board's Bluetooth is on
     // USB: `/arm-io/bluetooth` `transport-encoding` 0, where J473's says 7
@@ -62,7 +63,7 @@ fn from_disk(
         ecid: options.ecid,
         boot_command: options.boot_command,
         boot_args: format!(
-            "-v serial=3 serial-device-name=uart0 ml-timeout-debug-ack={} noidle=1",
+            "-v serial=3 serial-device-name=uart0 ml-timeout-debug-ack={}",
             stela_boot_core::guest_timeouts::picoseconds(DEBUG_ACK_SECONDS)
         ),
         ..boot_bundle::Options::default()
@@ -151,6 +152,24 @@ pub extern "sysv64" fn entry(handoff: u64) -> ! {
         native_processors,
     } = start(handoff);
     let mut host = open_host(handoff, &mut options, host_firmware, native_processors);
+    // The GPUs have started: the check reports them and stops here, before
+    // the guest's storage is opened or any of its partitions is written.
+    #[cfg(feature = "diagnostics")]
+    if options.gpu_check {
+        gpu::check();
+    }
+    // As the GPU check: the adapters have started and the host's network
+    // has its lease, nothing of the guest's storage is opened yet.
+    #[cfg(feature = "diagnostics")]
+    if options.wifi_check {
+        wifi_check::check(
+            &host.devices.rtl8852b,
+            &host.devices.host_network,
+            &host.devices.network_tried,
+            options.network_check.as_deref(),
+            options.wifi_check_ser,
+        );
+    }
     let storage = open_storage(handoff, &options, &mut host);
     // A single-user boot is a console, which draws through no GPU; without
     // one it gives macOS no Metal device (`System::hides_agx`).
@@ -267,6 +286,13 @@ fn start(handoff: u64) -> Started {
         handoff.tsc_source,
         handoff.tsc_tolerance_ppm,
     );
+    // This image's stop starts without the power hardware the loader's was
+    // given: a stop here answered neither the power button nor a restart at
+    // the stop, and the PC waited for a forced power-off.
+    if let Some(power) = &handoff.power {
+        crate::stop::arm(power, handoff.tsc_hz);
+    }
+    crate::fch_watchdog::adopt(handoff.fch_watchdog, handoff.root);
     // Before any AP: the boot processor's class, its caches, clock and
     // memory, with its heap's buffer (`HOST SPEED`).
     super::speed::calibrate_once();
@@ -284,12 +310,24 @@ fn start(handoff: u64) -> Started {
             layout::physical(0),
         )
     };
+    crate::native_memory::set_gpu_share(
+        handoff.gpu_share,
+        handoff.gpu_pages,
+        handoff.gpu_pages_held,
+        handoff.heap.bytes,
+    );
     // SAFETY: original private reservation held in the shared physmap, before
     // any remapper or AP has started.
     if let Err(error) = unsafe { crate::native_memory::initialize_amd_tables(handoff.amd_tables) } {
         output::arguments(format_args!(
             "HOST AMD-Vi table memory unavailable: {error:?}\n"
         ));
+    }
+    // SAFETY: the loader's private reservation, out of guest RAM and held in
+    // the shared physmap, after the heap's registration and before any
+    // driver or AP has started.
+    if let Err(error) = unsafe { crate::native_memory::initialize_dma32(handoff.dma32) } {
+        output::arguments(format_args!("HOST DMA32 pool unavailable: {error:?}\n"));
     }
     // SAFETY: loader-reserved immutable pages, kept in every shared-window
     // physmap; metadata and Arc are created in this active engine allocator.
@@ -336,6 +374,22 @@ fn start(handoff: u64) -> Started {
         Ok(options) => options,
         Err(error) => output::fatal(error),
     };
+    // As the loader asks of its own stop: the engine's restarts the PC too.
+    if options.restart_at_stop || options.wifi_check {
+        crate::stop::restart_at_stop();
+    }
+    output::arguments(format_args!(
+        "HOST STOP button={} reset={:?} restart_at_stop={}\n",
+        handoff
+            .power
+            .as_ref()
+            .map_or("none", |power| match power.pm1[0] {
+                Some(_) => "pm1",
+                None => "none",
+            }),
+        handoff.power.as_ref().and_then(|power| power.reset),
+        options.restart_at_stop || options.wifi_check,
+    ));
     // A profile names the code holding the heap's blocks past the size
     // classes, not only its largest.
     if options.profile {
@@ -431,8 +485,7 @@ fn open_host(
         .chain(options.restore_source.iter())
         .chain(options.nor.iter().filter(|_| !state_in_storage))
         .collect();
-    #[cfg(feature = "diagnostics")]
-    if options.audio_check.is_some() && !options.audio_own_hpet {
+    if (options.audio_check.is_some() || options.audio_hda) && !options.audio_own_hpet {
         output::fatal("the audio check requires an explicit --audio-own-hpet handoff");
     }
     let InstalledHost {
@@ -473,7 +526,11 @@ fn open_host(
             }
         ));
     }
-    let wants_network = (options.install.is_some() && !offline) || options.network_check.is_some();
+    // The Wi-Fi check's lease comes from the mount's own network, as the
+    // network check's does.
+    let wants_network = (options.install.is_some() && !offline)
+        || options.network_check.is_some()
+        || options.wifi_check;
     let mut devices = start_devices(
         handoff,
         options,
@@ -577,27 +634,17 @@ fn open_host(
             range.guest, range.bytes, range.host
         ));
     }
+    // The Wi-Fi check makes its own POST, over the station, once it knows
+    // the lease came over it.
     #[cfg(feature = "diagnostics")]
-    if let Some(url) = &options.network_check {
+    if let Some(url) = &options.network_check
+        && !options.wifi_check
+    {
         let Some(Ok(network)) = &devices.host_network else {
             output::fatal("the network check failed")
         };
-        // Any HTTP status proves the path end to end; only a transport
-        // failure (link, DHCP, DNS, TCP, malformed reply) fails the check.
-        let checked = network.0.borrow_mut().post_url(url, &[], "text/plain", b"");
-        match checked {
-            Ok(body) => {
-                output::arguments(format_args!(
-                    "NETWORK CHECK body bytes={} sha256={}\n",
-                    body.len(),
-                    stela_formats::sha256(&body)
-                ));
-                output::arguments(format_args!("NETWORK CHECK passed\n"))
-            }
-            Err(stela_runtime::net::NetError::Status(_)) => {
-                output::arguments(format_args!("NETWORK CHECK passed\n"))
-            }
-            Err(error) => output::fatal(format_args!("the network check failed: {error}")),
+        if let Err(error) = network::check(network, url) {
+            output::fatal(format_args!("the network check failed: {error}"))
         }
     }
     OpenedHost {
@@ -889,15 +936,17 @@ fn describe_host(
 }
 
 /// A part of "Setting up the Mac's hardware" begins: named on the log and,
-/// in an image with amdgpu, whose parts may wait on a GPU it is still
-/// bringing up, stored on the USB first. The step stores the log only at its
-/// end, so a part that never returns showed no line of its own: this one
-/// names it. Other images keep the step's single store, whose wait each
-/// part's store would add to every boot.
+/// where a bound GPU's driver may hang the parts that wait on it
+/// ([`gpu::bound_gpu_may_hang`]), stored on the USB first. The step stores
+/// the log only at its end, so a part that never returns showed no line of
+/// its own: this one names it. Other boots keep the step's single store,
+/// whose wait each part's store would add.
 fn hardware_step(name: &str) {
     output::arguments(format_args!("HARDWARE {name}\n"));
-    #[cfg(feature = "amdgpu")]
-    output::flush_log();
+    #[cfg(feature = "nvk")]
+    if gpu::bound_gpu_may_hang() {
+        output::flush_log();
+    }
 }
 
 fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
@@ -980,6 +1029,7 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
                 host_input,
                 host_usb,
                 host_bluetooth,
+                host_audio,
                 host_network,
                 usb_disks,
                 guest_network,
@@ -1209,6 +1259,7 @@ fn run_guest(boot: Boot<'_>, mut host: OpenedHost, mut storage: Storage) -> ! {
                 host_input,
                 host_usb,
                 host_bluetooth,
+                host_audio,
                 guest_network,
                 host_nor,
                 host_disks,
@@ -1488,6 +1539,16 @@ fn start_machine(boot: Boot<'_>, parts: MachineParts) -> ! {
     })
 }
 
+/// What probe found of the GPUs and the platform around them: the display
+/// controllers, the PCI-to-ISA bridges, each GPU's ACPI companion and the
+/// ports above each GPU.
+type FoundGpus = (
+    Vec<stela_drivers::gpu::Adapter>,
+    Vec<stela_drivers::probe::IsaBridge>,
+    Vec<(stela_drivers::bus::pci::Address, String)>,
+    stela_drivers::probe::GpuPorts,
+);
+
 /// Claim the GPUs from probe and start them in the host's Linux environment.
 /// A GPU that cannot start is reported, and the Mac boots without it; whether
 /// any started is the answer.
@@ -1498,11 +1559,7 @@ fn open_gpus(
     acpi: Option<&'static aml::HostAcpi>,
     handoff: &Handoff,
     firmware: &Option<alloc::sync::Arc<stela_drivers::firmware::Catalog>>,
-    (adapters, isa_bridges, companions): (
-        Vec<stela_drivers::gpu::Adapter>,
-        Vec<stela_drivers::probe::IsaBridge>,
-        Vec<(stela_drivers::bus::pci::Address, String)>,
-    ),
+    (adapters, isa_bridges, companions, ports): FoundGpus,
 ) -> bool {
     let heap = handoff.heap.physical..handoff.heap.physical + handoff.heap.bytes;
     let guest_ram = handoff.guest[..handoff.guest_count]
@@ -1524,7 +1581,6 @@ fn open_gpus(
     let tsc_hz = handoff.tsc_hz;
     #[cfg(feature = "nvk")]
     let heap_bytes = heap.end - heap.start;
-    crate::status::begin("Starting the GPU");
     let gop = if handoff.screen.is_some() {
         mmio.verified_framebuffer()
     } else {
@@ -1537,7 +1593,7 @@ fn open_gpus(
     // bounded firmware call.
     #[cfg(feature = "nvk")]
     if let Some(acpi) = acpi {
-        let adapters = adapters.clone();
+        let (adapters, companions) = (adapters.clone(), companions.clone());
         acpi.firmware(
             "GPU ACPI data",
             "GSP-RM gets none of it",
@@ -1545,8 +1601,6 @@ fn open_gpus(
             move |session| gpu::acpi_backlight::load(session, &adapters, &companions),
         );
     }
-    #[cfg(not(feature = "nvk"))]
-    let _ = companions;
     let claiming = host::rdtsc();
     let claimed = work.call_owned(60_000_000, move || {
         // The firmware's memory is read through the ACPI owner: a GPU's
@@ -1561,6 +1615,7 @@ fn open_gpus(
                 &services,
                 &adapters,
                 &isa_bridges,
+                &ports,
                 gop,
                 firmware.as_ref(),
                 &|address| gpu::link::port_above(mmio, address),
@@ -1568,8 +1623,8 @@ fn open_gpus(
         });
         (claimed, refused, random)
     });
-    let (claimed, random) = match claimed {
-        Ok((claimed, _, Some(random))) if !claimed.is_empty() => (claimed, random),
+    let (claimed, refused, random) = match claimed {
+        Ok((claimed, refused, Some(random))) if !claimed.is_empty() => (claimed, refused, random),
         Ok((_, refused, _)) => {
             // Each GPU that did not start, and why, or that there is none.
             use stela_boot_core::gpu_status;
@@ -1578,6 +1633,7 @@ fn open_gpus(
                 Some((first, rest)) => {
                     crate::status::warn(&gpu_status::refused(
                         first.vendor,
+                        &first.name,
                         &first.address,
                         first.device,
                         first.reason,
@@ -1586,6 +1642,7 @@ fn open_gpus(
                     for gpu in rest {
                         crate::status::info(&gpu_status::refused(
                             gpu.vendor,
+                            &gpu.name,
                             &gpu.address,
                             gpu.device,
                             gpu.reason,
@@ -1623,6 +1680,7 @@ fn open_gpus(
         #[cfg(feature = "nvk")]
         heap_bytes,
     };
+    gpu::amd_acpi_methods(acpi, &claimed, found.clone(), companions);
     // Store the claim's lines before Linux starts, so the USB keeps them
     // even when the start never returns.
     output::flush_log();
@@ -1643,7 +1701,22 @@ fn open_gpus(
     ));
     let ok = match opened {
         Ok(()) => {
-            crate::status::done("started");
+            // The GPU that draws, then why each other GPU found does not.
+            let (result, others) = gpu::started(&refused);
+            crate::status::done(&result);
+            for gpu in &refused {
+                crate::status::warning(&stela_boot_core::gpu_status::refused(
+                    gpu.vendor,
+                    &gpu.name,
+                    &gpu.address,
+                    gpu.device,
+                    gpu.reason,
+                    &gpu.why,
+                ));
+            }
+            for line in &others {
+                crate::status::info(line);
+            }
             true
         }
         Err(error) => {
@@ -1812,6 +1885,7 @@ fn place_devices(
                 disks: placement.usb_disks,
                 network: placement.guest_mac,
                 bluetooth: placement.guest_bluetooth,
+                audio: options.input,
             },
             scanout,
             firmware: &firmware,
@@ -2511,7 +2585,6 @@ struct Platform {
 /// The post-EBS diagnostic exclusively owns the conventional HDA controller
 /// and entire original HPET, including firmware/SMM, reset and comparator
 /// exclusion. It runs on the installed BSP before APs or other drivers start.
-#[cfg(feature = "diagnostics")]
 unsafe fn check_audio(
     handoff: &'static Handoff,
     owner: &mut host::HostOwner,
@@ -2737,7 +2810,6 @@ fn start_platform(
         })
         .ok()
         .map(|source| &*alloc::boxed::Box::leak(alloc::boxed::Box::new(source)));
-    #[cfg(feature = "diagnostics")]
     if let Some(mode) = options.audio_check {
         let source =
             native_mmio.unwrap_or_else(|| output::fatal("audio HPET aperture unavailable"));
@@ -2746,6 +2818,22 @@ fn start_platform(
         unsafe { check_audio(handoff, host_owner, source, mode) }.unwrap_or_else(|error| {
             output::arguments(format_args!("AUDIO CHECK failed: {error}\n"));
             output::fatal(format_args!("the audio check failed: {error}"))
+        });
+    } else if options.audio_hda {
+        let source =
+            native_mmio.unwrap_or_else(|| output::fatal("audio HPET aperture unavailable"));
+        // SAFETY: the entry checked the explicit HPET handoff; the sole BSP
+        // owns it before other devices. The report changes no audio state.
+        unsafe {
+            check_audio(
+                handoff,
+                host_owner,
+                source,
+                stela_boot_core::options::AudioCheck::Report,
+            )
+        }
+        .unwrap_or_else(|error| {
+            output::arguments(format_args!("AUDIO HDA report failed: {error}\n"));
         });
     }
     // Without an invariant TSC the HPET is the drivers' minimum delays and
@@ -2785,7 +2873,9 @@ fn start_platform(
         Err(error) => output::arguments(format_args!("NATIVE IRQ unavailable: {error:?}\n")),
     }
     takeover_part("clocks", &CLOCKS);
-    let clock = if options.boots_macos() {
+    // The GPU check starts the GPUs as a macOS boot does, and their Linux
+    // runs on this clock: without it no GPU is opened.
+    let clock = if options.boots_macos() || options.gpu_check {
         // SAFETY: this BSP owns the existing timer/IDT before any driver,
         // and the HPET only after its whole-controller handoff above.
         unsafe { service_clock(handoff, host_owner, native_mmio) }
@@ -2948,6 +3038,9 @@ fn start_platform(
     // SAFETY: before any GPU claim, with the loader root that maps the
     // ACPI tables, as the remapping units' were read above.
     unsafe { super::gpu::keep_video_bios_table(handoff.rsdp, handoff.root) };
+    // SAFETY: as above; the loader root maps the pages the boot kept.
+    unsafe { super::gpu::keep_pci_map(handoff.pci_map, handoff.root) };
+    super::gpu::keep_census(handoff.gpu_census);
     // The IOAPICs are the operating system's after ExitBootServices, as
     // every OS takes them: firmware and SMM program no routes at runtime.
     if let Some(pci) = &contained_pci {
@@ -3109,11 +3202,20 @@ struct HostDevices {
     host_input: Option<input::HostInput>,
     host_usb: Option<usb::HostUsb>,
     host_bluetooth: Option<bluetooth::HostBluetooth>,
+    host_audio: Option<audio::HostAudio>,
     host_network: Option<Result<network::Shared>>,
     usb_disks: Vec<alloc::boxed::Box<dyn stela_drivers::block::BlockDevice>>,
     guest_network: Option<network::GuestNetwork>,
     host_disks: storage::HostDisks,
     fdr: Option<alloc::boxed::Box<dyn stela_drivers::block::BlockDevice>>,
+    /// Each RTL8852B the probe took through stage 1, which the Wi-Fi check
+    /// reports.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    rtl8852b: Vec<stela_drivers::probe::Rtl8852b>,
+    /// Each adapter the host's network tried and got no address over, in
+    /// order, which the Wi-Fi check reports.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    network_tried: Vec<network::Tried>,
 }
 
 /// Probe the host's devices once, with the native services when the
@@ -3138,6 +3240,9 @@ fn start_devices(
     let mut fdr_device = None;
     let mut host_usb = None;
     let mut host_bluetooth: Option<bluetooth::HostBluetooth> = None;
+    let mut host_audio: Option<audio::HostAudio> = None;
+    let mut rtl8852b = Vec::new();
+    let mut network_tried = Vec::new();
     let (services, medium, preboot, host_input, host_network, usb_disks, guest_network, host_disks) =
         if targets.is_empty()
             && options.install_source.is_none()
@@ -3149,6 +3254,11 @@ fn start_devices(
             && !options.guest_network
             && translation_store.is_none()
             && fdr_partition.is_none()
+            // The GPU check starts the devices as a macOS boot does: the
+            // GPUs come up in this branch, beside the USB its log is on.
+            && !options.gpu_check
+            // The Wi-Fi check's adapters and log come up here too.
+            && !options.wifi_check
         {
             (
                 Vec::new(),
@@ -3176,8 +3286,7 @@ fn start_devices(
             storage_handoff.network = host::network_signal(bsp_apic);
             // A disk step given up to another core's hold wakes it too.
             storage::ring_owed_steps_at(bsp_apic);
-            #[cfg(feature = "diagnostics")]
-            if options.audio_check.is_some() {
+            if options.audio_check.is_some() || options.audio_hda {
                 // The audio check keeps the final slice even after shutdown.
                 storage_handoff.dma.end -= crate::audio_check::DMA_BYTES;
             }
@@ -3194,10 +3303,25 @@ fn start_devices(
             let owned_preboot = options.preboot.clone();
             let owned_usb = options.usb_storage.clone();
             let owned_wifi = wifi_network(handoff, options);
+            // The Wi-Fi check listens on its channel, 36 at 80 MHz unless
+            // it names one, before the station starts; the option parser
+            // refused a channel the driver does not tune.
+            let wifi_channel = options.wifi_check.then(|| {
+                options
+                    .wifi_check_channel
+                    .and_then(stela_boot_core::options::WifiCheckChannel::channel)
+                    .unwrap_or_else(
+                        stela_drivers::net::wifi::realtek::ax::radio::Plan::default_channel,
+                    )
+            });
             let owned_writes = disk_writes(handoff);
             let external = options.external_disks.then(|| {
-                stela_soc::machine::UsbCables::disk_ports(options.guest_network, options.input)
-                    .saturating_sub(owned_usb.len())
+                stela_soc::machine::UsbCables::disk_ports(
+                    options.guest_network,
+                    options.input,
+                    options.input,
+                )
+                .saturating_sub(owned_usb.len())
             });
             let root = handoff.root;
             let heap = handoff.heap.physical..handoff.heap.physical + handoff.heap.bytes;
@@ -3243,6 +3367,7 @@ fn start_devices(
                             fdr: fdr_partition,
                             usb_disks: &owned_usb,
                             wifi: owned_wifi.as_ref(),
+                            wifi_channel,
                             external,
                             boot_disk: boot_disk.as_deref(),
                             device_skips,
@@ -3280,11 +3405,14 @@ fn start_devices(
                 gpus,
                 gpu_companions,
                 isa_bridges,
+                gpu_ports,
                 usb,
                 bluetooth: host_controller,
+                audio: host_audio_sources,
                 usb_disks,
                 disks,
                 power,
+                rtl8852b: identities,
             } = opened
                 .unwrap_or_else(|error| output::fatal(error))
                 .unwrap_or_else(|refused| {
@@ -3299,6 +3427,27 @@ fn start_devices(
                 });
             if let Some(acpi) = host_acpi {
                 acpi.retain_power(power);
+            }
+            rtl8852b = identities;
+            // The guest's speaker plays on the first host USB audio output
+            // with a 48 kHz playback format; the others are released in the
+            // loader's root, where their endpoints are closed.
+            let mut owners = host_audio_sources.into_iter();
+            for owner in owners.by_ref() {
+                host_audio = audio::HostAudio::new(owner, root);
+                if host_audio.is_some() {
+                    break;
+                }
+            }
+            let rest: Vec<_> = owners.collect();
+            if !rest.is_empty() {
+                network::in_loader_root(root, || drop(rest));
+            }
+            if host_audio.is_none() && options.input {
+                output::arguments(format_args!(
+                    "AUDIO no host USB audio output with 48 kHz playback: the guest's speaker \
+                     stays silent; plug a USB speaker or headset in before boot\n"
+                ));
             }
             // The disks' step ends with what it found before the GPU's
             // begins, which would end it without.
@@ -3323,12 +3472,20 @@ fn start_devices(
             if let Some(log) = log {
                 crate::log_file::resume(log);
             }
+            // The GPU check starts them as a macOS boot does.
+            let starts_gpus = options.boots_macos() || options.gpu_check;
+            // The step begins before anything that keeps the GPUs off, so
+            // the warning that ends it is shown and logged: one with no
+            // step running is dropped (`status::warn`).
+            if starts_gpus {
+                crate::status::begin("Starting the GPU");
+            }
             let work = kernel_work.inspect_err(|reason| {
-                if options.boots_macos() {
+                if starts_gpus {
                     crate::status::warn(&stela_boot_core::work_status::gpu_without_work(reason));
                 }
             });
-            if options.boots_macos()
+            if starts_gpus
                 && let Ok(work) = work
                 && open_gpus(
                     work,
@@ -3337,7 +3494,7 @@ fn start_devices(
                     host_acpi,
                     handoff,
                     host_firmware,
-                    (gpus, isa_bridges, gpu_companions),
+                    (gpus, isa_bridges, gpu_companions, gpu_ports),
                 )
             {
                 let firmware = handoff
@@ -3368,14 +3525,26 @@ fn start_devices(
             // vendor commands and replies, which BlueTool's chip boot and
             // bluetoothd's bring-up do not take. It is released in the
             // loader's root by its drop. The log says so once.
-            if let Some(line) = stela_boot_core::guest_bluetooth::model_line(
-                host_controller.is_some(),
-                options.input,
-            ) {
-                output::arguments(format_args!("{line}"));
-                host_bluetooth = Some(bluetooth::HostBluetooth::modeled(handoff.root));
+            //
+            // `--bluetooth-host` lends the host controller instead, for a
+            // controller whose firmware Stela starts before the guest; this
+            // is experimental and the guest may not bring it up.
+            if options.bluetooth_host && host_controller.is_some() {
+                output::arguments(format_args!(
+                    "BLUETOOTH the guest uses this computer's controller \
+                     (--bluetooth-host, experimental)\n"
+                ));
+                host_bluetooth = host_controller;
+            } else {
+                if let Some(line) = stela_boot_core::guest_bluetooth::model_line(
+                    host_controller.is_some(),
+                    options.input,
+                ) {
+                    output::arguments(format_args!("{line}"));
+                    host_bluetooth = Some(bluetooth::HostBluetooth::modeled(handoff.root));
+                }
+                drop(host_controller);
             }
-            drop(host_controller);
             // With no adapter started, the screen names each one found and
             // why it stayed off, before the steps that need one say so.
             if links.devices.is_empty() && (wants_network || options.guest_network) {
@@ -3407,18 +3576,24 @@ fn start_devices(
             // install needs it, and the guest takes one of the others.
             let network = wants_network.then(|| {
                 crate::status::begin("Getting a network address");
-                network::HostNetwork::open(&mut links, host_clock, handoff, options)
-                    .inspect(|network| crate::status::done(network.describe()))
-                    .map(|network| network::Shared(Rc::new(RefCell::new(network))))
-                    .inspect_err(|error| {
-                        output::arguments(format_args!("host network refusal: {error}\n"));
-                        // The step ends with the first line; each adapter's
-                        // line and the advice follow on lines of their own.
-                        let text = error.to_string();
-                        let mut lines = text.lines();
-                        crate::status::warn(lines.next().unwrap_or_default());
-                        lines.for_each(crate::status::info);
-                    })
+                network::HostNetwork::open(
+                    &mut links,
+                    host_clock,
+                    handoff,
+                    options,
+                    &mut network_tried,
+                )
+                .inspect(|network| crate::status::done(network.describe()))
+                .map(|network| network::Shared(Rc::new(RefCell::new(network))))
+                .inspect_err(|error| {
+                    output::arguments(format_args!("host network refusal: {error}\n"));
+                    // The step ends with the first line; each adapter's
+                    // line and the advice follow on lines of their own.
+                    let text = error.to_string();
+                    let mut lines = text.lines();
+                    crate::status::warn(lines.next().unwrap_or_default());
+                    lines.for_each(crate::status::info);
+                })
             });
             // The guest's adapter is its own, one the mount's client left.
             // Without one the Mac boots with no network, which is reported
@@ -3436,7 +3611,7 @@ fn start_devices(
                 Some(Err(_)) | None => None,
             });
             let guest_network = match options.guest_network {
-                true => network::GuestNetwork::open(&mut links)
+                true => network::GuestNetwork::open(&mut links, options.ssid.is_some())
                     .inspect_err(|error| {
                         output::arguments(format_args!("guest network refusal: {error}\n"));
                         ident::set(
@@ -3489,10 +3664,13 @@ fn start_devices(
         host_input,
         host_usb,
         host_bluetooth,
+        host_audio,
         host_network,
         usb_disks,
         guest_network,
         host_disks,
         fdr: fdr_device,
+        rtl8852b,
+        network_tried,
     }
 }

@@ -16,6 +16,7 @@ use stela_contracts::refuse;
 mod start;
 pub(crate) use start::entry;
 mod aml;
+mod audio;
 mod bluetooth;
 mod boot_image;
 pub(crate) mod bundle;
@@ -56,6 +57,8 @@ mod store_file;
 mod topology;
 pub(crate) mod translations;
 mod usb;
+#[cfg(feature = "diagnostics")]
+mod wifi_check;
 pub(crate) mod xstate;
 
 use crate::{
@@ -1172,6 +1175,7 @@ struct RunIo {
     host_input: Option<input::HostInput>,
     host_usb: Option<usb::HostUsb>,
     host_bluetooth: Option<bluetooth::HostBluetooth>,
+    host_audio: Option<audio::HostAudio>,
     guest_network: Option<network::GuestNetwork>,
     host_nor: Option<nor::HostNor>,
     host_disks: storage::HostDisks,
@@ -1248,6 +1252,7 @@ fn run_machine<H: Host>(
         host_input,
         host_usb,
         host_bluetooth,
+        host_audio,
         guest_network,
         host_nor,
         host_disks,
@@ -1266,6 +1271,7 @@ fn run_machine<H: Host>(
             input: host_input,
             usb: host_usb,
             bluetooth: host_bluetooth,
+            audio: host_audio,
         },
         guest_network,
         host_nor,
@@ -1586,4 +1592,10 @@ pub(crate) unsafe fn in_loader_root_at_stop<T>(root: u64, call: impl FnOnce() ->
 pub(crate) fn stop_gpus_for_fatal() {
     #[cfg(feature = "nvk")]
     gpu::gate::stop_for_fatal();
+}
+
+/// Before a stop draws its reason: the firmware's screen back when a GPU
+/// claim holds it and nothing ended its picture ([`gpu::picture_at_stop`]).
+pub(crate) fn firmware_picture_at_stop() {
+    gpu::picture_at_stop();
 }

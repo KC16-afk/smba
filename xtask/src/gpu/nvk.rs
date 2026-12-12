@@ -133,9 +133,11 @@ const LIBDRM_AMDGPU: Library = Library {
     // What libdrm's configuration (its `config.h`) and its amdgpu build set
     // for a Linux target with GCC's atomic builtins. The table of marketing
     // names lies under its data directory; the image holds no file system,
-    // so a device has no marketing name and libdrm says once per device
-    // which file it lacks.
+    // so a device has no marketing name. What the library prints goes
+    // through `compat/mesa/drm.c`, which names its lines and says once per
+    // boot which files it lacks.
     defines: &[
+        "fprintf=libdrm_amdgpu_report",
         "HAVE_LIBDRM_ATOMIC_PRIMITIVES=1",
         "HAVE_LIB_ATOMIC_OPS=0",
         "HAVE_ALLOCA_H=1",
@@ -150,6 +152,10 @@ const LIBDRM_AMDGPU: Library = Library {
         ("amdgpu_bo_set_metadata", "libdrm_amdgpu_bo_set_metadata"),
     ],
 };
+
+/// "Stela statically", the build ID note of `compat/mesa/build_id.c`, in hex
+/// with its 20 bytes' padding.
+const RADV_BUILD_ID: &str = "-Dradv-build-id=5374656c6120737461746963616c6c7900000000";
 
 /// The loader entry every Mesa Vulkan driver defines.
 const ENTRY: &str = "vk_icdGetInstanceProcAddr";
@@ -198,7 +204,8 @@ const ANV: Driver = Driver {
     stand_ins: &["anv_nir_options"],
     libraries: &[],
 };
-/// RADV, with ACO, for AMD GPUs from GFX6. Mesa's configuration has it
+/// RADV, with ACO, for the AMD GPUs the port drives, from GFX8
+/// (`stela_driver_core::amd_metal`). Mesa's configuration has it
 /// compile the shaders that build acceleration structures from GLSL, which
 /// needs the host's glslang; without it RADV would report ray tracing it
 /// cannot build. Its objects are its shared library's own, not a library's,
@@ -215,9 +222,13 @@ pub(super) const RADV: Driver = Driver {
         "metro_exodus_GetSemaphoreCounterValue",
         "radv_metro_exodus_GetSemaphoreCounterValue",
     )],
-    options: &["-Damd-use-llvm=false"],
+    // RADV keys its cache UUID on the build ID of its own shared object, read
+    // through `dladdr`, which the image lacks: without one no physical device
+    // is made ("cannot generate UUID"). Mesa's option names the ID instead,
+    // here the bytes of the one note `compat/mesa/build_id.c` gives NVK and ANV.
+    options: &["-Damd-use-llvm=false", RADV_BUILD_ID],
     host_tools: true,
-    // AMD's stack gives no Vulkan driver yet.
+    // A release image holds no amdgpu, so none of its GPUs asks for RADV.
     released: false,
     model: "radv_query.c",
     stand_ins: &["radv_nir_options", "radv_submit"],
@@ -282,7 +293,7 @@ const SKIPPED: [&str; 12] = [
 ];
 /// The Metal compiler service, under `compiler`, built with the first
 /// driver's model unit's flags.
-const AIR: [&str; 16] = [
+pub(super) const AIR: [&str; 16] = [
     "air_call",
     "air_calls",
     "air_commands",
@@ -785,6 +796,12 @@ fn include_flags(clang: &Path, libc: &Path) -> Result<Vec<String>> {
 /// saw the build host's, which lays out its types differently.
 fn bindings(build: &Path, path: &Path, flags: &[String], libclang: &Path) -> Result<()> {
     let plan = fs::read_to_string(build.join("build.ninja"))?;
+    // Bindgen's new outputs and the kept ones are made here, outside the
+    // build directories `stela-mesa`'s build watches whole.
+    let copies = build.with_file_name("bindings");
+    fs::create_dir_all(&copies)?;
+    let copy = |target: &Path, kind: &str| super::support::copy_in(&copies, build, target, kind);
+    let mut made = Vec::new();
     for command in plan
         .lines()
         .filter_map(|line| line.strip_prefix(" COMMAND = "))
@@ -801,9 +818,32 @@ fn bindings(build: &Path, path: &Path, flags: &[String], libclang: &Path) -> Res
                 .context("bindgen flags")?
                 + 1,
         );
+        // Bindgen writes a new copy of its output. Ninja's run above makes
+        // the output again from Meson's command each time, so ours is put
+        // back with the time it had when its bindings last changed, and the
+        // Mesa crates that compile it stay fresh
+        // (`support::restore_if_unchanged`).
+        let mut ours = ours.to_vec();
+        let mut outputs = Vec::new();
+        for flag in 0..ours.len() {
+            // Bindgen gives the file of its static functions' wrappers a `.c`
+            // extension of its own, so that new copy's name ends in one.
+            let extension = match ours[flag].as_str() {
+                "-o" | "--output" => "",
+                "--wrap-static-fns-path" => ".c",
+                _ => continue,
+            };
+            let Some(path) = ours.get_mut(flag + 1) else {
+                continue;
+            };
+            let output = build.join(&*path);
+            let fresh = PathBuf::from(format!("{}{extension}", copy(&output, "new").display()));
+            *path = fresh.display().to_string();
+            outputs.push((fresh, output));
+        }
         exec(
             Command::new(program)
-                .args(ours)
+                .args(&ours)
                 .args(flags)
                 .args(["-nostdinc", "-U__CYGWIN__", "-D__linux__", "-U__unix__"])
                 .arg("-DSTELA_LIBC")
@@ -817,11 +857,30 @@ fn bindings(build: &Path, path: &Path, flags: &[String], libclang: &Path) -> Res
                 .env("LIBCLANG_PATH", libclang)
                 .env("PATH", path),
         )?;
+        for (fresh, output) in outputs {
+            super::support::restore_if_unchanged(&fresh, &output, &copy(&output, "kept"))?;
+            made.push(output);
+        }
     }
-    fs::copy(
-        build.join("src/compiler/rust/bindings.rs"),
-        build.join("src/compiler/rust/libcompiler.rlib.p/structured/bindings.rs"),
-    )?;
+    // Ninja copies some of them into a crate's structured sources, as the
+    // compiler's bindings and wrappers, and makes those copies again too:
+    // each takes ours back the same way.
+    for line in plan.lines() {
+        let Some((target, source)) = line
+            .strip_prefix("build ")
+            .and_then(|rest| rest.split_once(": COPY_FILE "))
+        else {
+            continue;
+        };
+        let source = build.join(source.split(" || ").next().unwrap_or(source).trim());
+        if !made.contains(&source) {
+            continue;
+        }
+        let target = build.join(target);
+        let fresh = copy(&target, "new");
+        fs::copy(&source, &fresh)?;
+        super::support::restore_if_unchanged(&fresh, &target, &copy(&target, "kept"))?;
+    }
     Ok(())
 }
 
@@ -1292,9 +1351,9 @@ pub fn build(jobs: u16) -> Result<()> {
     let build = directory.join("build");
     let (_, path, host) = paths(&directory)?;
     fs::create_dir_all(&directory)?;
-    // The list names what the archives hold, so it goes until they are made.
+    // The list names what the archives hold. A build that fails before they
+    // change leaves both as they were, so the list stays until then.
     let linked = directory.join(LINKED);
-    let _ = fs::remove_file(&linked);
     super::llvm::build(&toolchain, jobs, false)?;
     let sysroot = Sysroot::build(&toolchain, &directory, jobs)?;
     let choice = Choice::new(
@@ -1330,20 +1389,37 @@ pub fn build(jobs: u16) -> Result<()> {
                 .to_string_lossy(),
         )
     });
+    // Each archive is made beside the one in place and replaces it only when
+    // their bytes differ, so an unchanged one keeps its modification time and
+    // `stela-mesa`'s build, which watches it, stays fresh. The list goes
+    // before either archive changes and is written again, only when it
+    // differs, once both are in place: `stela-driver-gpu`'s build watches it,
+    // and a new list there compiles all of amdgpu, nouveau and xe again.
     let archive = directory.join("libstela-nvk.a");
+    let mut made = Vec::new();
     for (name, members) in [("libstela-vulkan.a", &whole), ("libstela-nvk.a", &lazy)] {
         let archive = directory.join(name);
-        if archive.is_file() {
-            fs::remove_file(&archive)?;
-        }
-        super::support::archive(
+        let fresh = super::support::fresh(&archive);
+        super::support::make_archive(
             &toolchain.archiver,
-            &archive,
+            &fresh,
             members.iter().map(|unit| &unit.output),
         )?;
+        let same = super::support::same_bytes(&fresh, &archive)?;
+        made.push((fresh, archive, same));
+    }
+    if made.iter().any(|(_, _, same)| !same) {
+        let _ = fs::remove_file(&linked);
+    }
+    for (fresh, archive, same) in made {
+        if same {
+            fs::remove_file(&fresh)?;
+        } else {
+            fs::rename(&fresh, &archive)?;
+        }
     }
     let names: Vec<&str> = choice.drivers.iter().map(|driver| driver.name).collect();
-    fs::write(&linked, names.join("\n") + "\n")?;
+    super::support::write_if_changed(&linked, (names.join("\n") + "\n").as_bytes())?;
     println!(
         "{} objects of Vulkan drivers {} in {}",
         units.len(),
@@ -1357,32 +1433,47 @@ pub fn build(jobs: u16) -> Result<()> {
     Ok(())
 }
 
-/// Builds `compat/libc/tests/libc_test.c` with the C library as a static Linux
-/// program, and runs it.
+/// Builds `compat/libc/tests/libc_test.c` with the C library and libdrm's
+/// stand-in (`compat/mesa/drm.c`) as a static Linux program, and runs it.
 fn test_libc(toolchain: &Toolchain, sysroot: &Sysroot, directory: &Path) -> Result<()> {
     let libc = gpu().join("compat/libc");
     let output = directory.join("libc-test");
     fs::create_dir_all(&output)?;
     let resource = format!("{}/include", resource_directory(&toolchain.clang)?);
-    let test = output.join("libc_test.o");
-    exec(
-        Command::new(&toolchain.clang)
-            .args(LIBC_TEST_FLAGS)
-            .arg("-isystem")
-            .arg(&libc)
-            .arg("-isystem")
-            .arg(&resource)
-            .arg("-c")
-            .arg(libc.join("tests/libc_test.c"))
-            .arg("-o")
-            .arg(&test),
-    )?;
+    let libdrm = third_party("libdrm");
+    let mut objects = Vec::new();
+    for source in [
+        libc.join("tests/libc_test.c"),
+        gpu().join("compat/mesa/drm.c"),
+    ] {
+        let object = output.join(
+            source
+                .with_extension("o")
+                .file_name()
+                .context("a test source")?,
+        );
+        exec(
+            Command::new(&toolchain.clang)
+                .args(LIBC_TEST_FLAGS)
+                .arg("-isystem")
+                .arg(&libc)
+                .arg("-isystem")
+                .arg(&resource)
+                .arg(format!("-I{}", libdrm.display()))
+                .arg(format!("-I{}", libdrm.join("include/drm").display()))
+                .arg("-c")
+                .arg(&source)
+                .arg("-o")
+                .arg(&object),
+        )?;
+        objects.push(object);
+    }
     let program = output.join("libc_test");
     exec(
         Command::new(&toolchain.linker)
             .args(["-static", "-o"])
             .arg(&program)
-            .arg(&test)
+            .args(&objects)
             .arg(sysroot.libc()),
     )?;
     exec(&mut Command::new(&program)).context("the C library's test failed")

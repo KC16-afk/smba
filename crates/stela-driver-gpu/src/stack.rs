@@ -8,6 +8,7 @@
 //! vendor is driven is then the kernel driver's own ID table's answer, when
 //! Linux matches the function against the registered driver.
 use crate::{Adapter, Vendor};
+use alloc::string::String;
 use core::ffi::c_void;
 
 /// A device-control call on the bound GPU's open DRM file: the request code
@@ -23,7 +24,18 @@ pub struct Kernel {
     pub admits: fn(&Adapter) -> Result<(), &'static str>,
     /// The BAR of the device's register window, whose first page the boot
     /// reads before the function's reset.
-    pub registers: usize,
+    pub registers: fn(&Adapter) -> usize,
+    /// The BAR of device memory the driver maps whole as it starts (amdgpu's
+    /// `ioremap_wc` of all visible VRAM, xe's of its LMEM BAR), which Stela's
+    /// page window maps in 4 KiB pages whose tables the memory plan counts;
+    /// `None` for a driver that maps device memory a buffer at a time.
+    pub aperture: Option<u8>,
+    /// Whether the driver's probe takes the GPU from the firmware itself,
+    /// resetting it with the family's own reset where a previous driver left
+    /// it running (amdgpu's `amdgpu_device_need_reset_on_init`), so that a
+    /// function without a function-local reset is handed over with bus
+    /// mastering off and no reset of the boot's, as Linux binds it.
+    pub resets_itself: bool,
     /// The address bits of the DMA mask the driver sets on this device; a
     /// mapping past it is refused, not truncated.
     pub dma_bits: fn(&Adapter) -> u8,
@@ -37,6 +49,10 @@ pub struct Kernel {
     /// [`Self::integrated`] stands. [`metal_devices`] reads the bound GPU's
     /// answer.
     pub probed_integrated: Option<fn(Control) -> Option<bool>>,
+    /// For a driver that decides [`Self::probed_integrated`] during its
+    /// probe, what the boot can tell before the memory plan, where no driver
+    /// has probed yet.
+    pub discovered_integrated: Option<Discovered>,
     /// The driver's own identifier of the bound chip, by its query ioctl.
     pub chip: fn(Control) -> Option<u32>,
     /// The bytes of device memory the driver makes available.
@@ -45,6 +61,85 @@ pub struct Kernel {
     /// close of its files, how it tells whether it reset the GPU, so a GPU
     /// it reset during its first work is left unreleased.
     pub reset: Option<Reset>,
+    /// What the driver says of the bound chip, by its query ioctls, for the
+    /// boot log's one summary of the GPU: its family, the firmware versions
+    /// it runs and the memory it found.
+    pub describe: Option<fn(Control) -> Option<String>>,
+    /// The driver's DRM version, its `struct drm_driver`'s major, minor and
+    /// patchlevel, which the build reads from its source
+    /// ([`crate::drm_version`]), so the boot names it without opening a file
+    /// of the GPU; `None` where the build had no source to read.
+    pub version: Option<(u32, u32, u32)>,
+    /// Whether the driver reads its video BIOS from the platform ROM and the
+    /// expansion ROM BAR where the GPU's own copy is not found, so its claim
+    /// gives it the option ROM the firmware read (and ATRM's image) and
+    /// places a ROM BAR the firmware left unassigned: amdgpu
+    /// (`amdgpu_get_bios`) and xe's display (`intel_bios_init`, its VBT
+    /// through `pci_map_rom`). nouveau shadows its image from PRAMIN or
+    /// PROM, and reaches the PCI ROM and the platform ROM only when those
+    /// and ACPI give none (`nvbios_shadow`'s `skip`), so its claim does
+    /// neither and gives it the VFCT image alone, as before.
+    pub reads_rom: bool,
+    /// Whether a fatal stop raised on the boot CPU, outside Linux, runs this
+    /// driver's unload there before the machine resets: amdgpu, whose PSP
+    /// ring and video decoder a reset leaves running, so the GPU's next
+    /// start fails at its PSP ring. nouveau's unload waits on GSP-RM's
+    /// replies and was never run beside the stopped work's own state on
+    /// that processor, so a stop there leaves its firmware running, as
+    /// every such stop did; a stop on another processor unloads it.
+    pub unloads_on_boot_cpu: bool,
+    /// Whether the heap's own need beside this driver and its Vulkan driver
+    /// was measured (`host_memory::HEAP_OWN`, beside amdgpu and RADV), so
+    /// that where no share is planned Linux's pages may be held to what the
+    /// heap holds past it ([`pages_bounded`]). nouveau's pages beside NVK
+    /// were not: its GSP-RM image and buffers, NVK's GART buffers (most of
+    /// a GPU's mapped memory where its BAR 1 is not resized) and its
+    /// evictions from VRAM keep the whole heap as Linux's RAM and TTM's own
+    /// limit, half of it, as every boot gave them.
+    pub pages_bounded: bool,
+}
+
+/// Whether the memory plan holds Linux's pages to what the heap holds past
+/// its own need where no share is planned (`host_memory::GpuPlan::bounded`):
+/// some GPU starts, and every one that does has a driver that need was
+/// measured beside ([`Kernel::pages_bounded`]).
+pub fn pages_bounded<'a>(kernels: impl IntoIterator<Item = &'a Kernel>) -> bool {
+    let mut kernels = kernels.into_iter().peekable();
+    kernels.peek().is_some() && kernels.all(|kernel| kernel.pages_bounded)
+}
+
+/// The driver among `kernels`, those of the bound GPUs, whose unload a
+/// fatal stop on the boot CPU does not run there
+/// ([`Kernel::unloads_on_boot_cpu`]): one is enough to leave every GPU's
+/// firmware running, as the unload stops them all together.
+pub fn kept_from_boot_cpu_unload<'a>(
+    kernels: impl IntoIterator<Item = &'a Kernel>,
+) -> Option<&'static str> {
+    kernels
+        .into_iter()
+        .find(|kernel| !kernel.unloads_on_boot_cpu)
+        .map(|kernel| kernel.driver)
+}
+
+/// The drivers' DRM versions as the build read them; an image without a
+/// driver's port uses none of its.
+#[allow(dead_code)]
+mod versions {
+    include!(concat!(env!("OUT_DIR"), "/drm_versions.rs"));
+}
+
+/// How a driver that decides whether a GPU is integrated during its probe
+/// decides it, for the boot to tell before any probe.
+#[derive(Clone, Copy)]
+pub struct Discovered {
+    /// Its kind as the driver's own table gives it for a device the table
+    /// names (`AMD_IS_APU` on amdgpu's entries); `None` for one it takes by
+    /// class and identifies by the device's IP discovery table.
+    pub named: fn(&Adapter) -> Option<bool>,
+    /// For one it identifies by its IP discovery table, whether the graphics
+    /// block version that table lists (major, minor, revision) is one the
+    /// driver flags built into the processor.
+    pub graphics: fn((u8, u8, u8)) -> bool,
 }
 
 /// A kernel driver's watch for resets: a context on a file of its own,
@@ -65,6 +160,49 @@ pub enum ResetState {
     Reset,
     /// The driver is resetting the GPU now.
     Resetting,
+}
+
+impl ResetState {
+    /// Why a lost device's reopen is refused, `None` where it may run: the
+    /// driver still resets the GPU after [`ResetWait`] waited for it. The
+    /// open of a new device, its first work and every close would wait for
+    /// the reset's end, in the turn every client waits on.
+    pub fn refuses_reopen(self) -> Option<&'static str> {
+        (self == Self::Resetting).then_some(RESET_DID_NOT_END)
+    }
+}
+
+/// The seconds a lost device's reopen waits for its kernel driver's reset
+/// of the GPU to end: the driver's own job timeout (10 s for amdgpu's
+/// graphics queues) and a full reset of the GPU with its firmware reloaded
+/// fit well within it.
+pub const RESET_WAIT_SECONDS: u64 = 30;
+
+const RESET_DID_NOT_END: &str = "its kernel driver's reset of the GPU did not end within 30 s";
+
+/// How long a lost device's reopen has waited for the driver's reset of
+/// the GPU. While the reset runs, a reopen waits: no new device is opened,
+/// the lost one stays, and the connection that asked says why. That is no
+/// failed reopen. Once the reset ran [`RESET_WAIT_SECONDS`], the reopen
+/// runs and is refused ([`ResetState::refuses_reopen`]), as any reopen that
+/// fails.
+#[derive(Debug, Default)]
+pub struct ResetWait {
+    since: Option<u64>,
+}
+
+impl ResetWait {
+    /// Why the reopen waits now, `None` where it runs: `state` is what the
+    /// watch answers at `now`, in ticks of `hz` a second.
+    pub fn wait(&mut self, state: Option<ResetState>, now: u64, hz: u64) -> Option<&'static str> {
+        if state != Some(ResetState::Resetting) {
+            self.since = None;
+            return None;
+        }
+        let since = *self.since.get_or_insert(now);
+        (now.saturating_sub(since) < hz.saturating_mul(RESET_WAIT_SECONDS))
+            .then_some("its kernel driver is still resetting the GPU")
+    }
 }
 
 /// One vendor's stack.
@@ -117,7 +255,10 @@ pub static NVIDIA: GpuStack = GpuStack {
         // nouveau's table holds every NVIDIA display function; what it does
         // with a chip it does not know is its probe's answer.
         admits: |_| Ok(()),
-        registers: 0,
+        registers: |_| 0,
+        // nouveau maps BAR1 a buffer at a time (`nouveau_ttm_io_mem_reserve`).
+        aperture: None,
+        resets_itself: false,
         // The Turing-and-later MMUs' `dma_bits` (`nvkm/subdev/mmu/tu102.c`
         // 47, `gh100.c` 52), which `nvkm_device_pci_new` sets as the mask.
         dma_bits: |_| 47,
@@ -125,9 +266,15 @@ pub static NVIDIA: GpuStack = GpuStack {
         // built-in GPUs are platform devices, not PCI functions.
         integrated: |_| false,
         probed_integrated: None,
+        discovered_integrated: None,
         chip: crate::nouveau_chip::query::chipset,
         memory_bytes: crate::nouveau_chip::query::memory_bytes,
         reset: None,
+        describe: None,
+        version: versions::NOUVEAU,
+        reads_rom: false,
+        unloads_on_boot_cpu: false,
+        pages_bounded: false,
     },
     #[cfg(feature = "metal")]
     metal: Some(crate::metal::nvidia::ADMISSION),
@@ -135,26 +282,35 @@ pub static NVIDIA: GpuStack = GpuStack {
     vulkan: Some(crate::metal::nvidia::DRIVER),
 };
 
-/// amdgpu with its display core, and RADV's admission. RADV is its Vulkan
-/// driver in an image built with `radv` ([`AMD_VULKAN`]); in any other its
-/// GPU shows the frames another GPU draws, on the displays wired to it.
+/// amdgpu with its display core, RADV's admission and RADV, with ACO, as
+/// its Vulkan driver when the image holds it ([`AMD_VULKAN`]). Whether its
+/// GPU serves the Metal device is [`metal_devices`]' choice; otherwise, or
+/// in an image built without RADV's tools, it shows the frames another GPU
+/// draws on the displays wired to it.
 #[cfg(feature = "amdgpu-port")]
 pub static AMD: GpuStack = GpuStack {
     vendor: Vendor::Amd,
     kernel: Kernel {
         driver: "amdgpu",
         admits: crate::amdgpu::admits,
-        // `rmmio_base` of every family from Bonaire on (`amdgpu_device.c`);
-        // BAR 0 is the memory aperture. The older families are refused.
-        registers: 5,
+        // `rmmio_base` (`amdgpu_device.c`): BAR 5 for every family Stela
+        // drives; BAR 0 is the memory aperture.
+        registers: crate::amdgpu::registers,
+        // `amdgpu_ttm_init`: `ioremap_wc(aper_base, visible_vram_size)`, BAR 0.
+        aperture: Some(0),
+        resets_itself: true,
         // The mask the device's memory controller block sets
         // (`gmc_v*_0.c`), or the narrowest of those IP discovery chooses.
         dma_bits: crate::amdgpu::dma_bits,
         // Its table flags only the older APUs it names by ID; IP discovery
         // flags the rest during the probe, after the claim, so the bound
-        // device's answer decides.
-        integrated: |_| false,
+        // device's answer decides for them.
+        integrated: crate::amdgpu::integrated,
         probed_integrated: Some(crate::amdgpu::query::integrated),
+        discovered_integrated: Some(Discovered {
+            named: crate::amdgpu::named_integrated,
+            graphics: crate::amdgpu::discovered_integrated,
+        }),
         chip: crate::amdgpu::query::family,
         memory_bytes: crate::amdgpu::query::memory_bytes,
         // A hung GPU's recovery holds back the VM work every later close of
@@ -163,6 +319,11 @@ pub static AMD: GpuStack = GpuStack {
             watch: crate::amdgpu::query::reset_watch,
             state: crate::amdgpu::query::reset_state,
         }),
+        describe: Some(crate::amdgpu::query::describe),
+        version: versions::AMDGPU,
+        reads_rom: true,
+        unloads_on_boot_cpu: true,
+        pages_bounded: true,
     },
     #[cfg(feature = "metal")]
     metal: Some(crate::metal::amd::ADMISSION),
@@ -170,15 +331,20 @@ pub static AMD: GpuStack = GpuStack {
     vulkan: AMD_VULKAN,
 };
 
-/// RADV, in an image built with `radv`, whose build links it.
-#[cfg(all(feature = "amdgpu-port", feature = "radv", not(test), stela_vulkan_amd))]
-const AMD_VULKAN: Option<crate::metal::native::Driver> = Some(crate::metal::amd::DRIVER);
-/// No Vulkan driver: an image built without `radv`.
+/// RADV, in an image whose Mesa build holds it.
 #[cfg(all(
     feature = "amdgpu-port",
     feature = "metal-linked",
     not(test),
-    not(all(feature = "radv", stela_vulkan_amd))
+    stela_vulkan_amd
+))]
+const AMD_VULKAN: Option<crate::metal::native::Driver> = Some(crate::metal::amd::DRIVER);
+/// No Vulkan driver: an image built where RADV's tools were missing.
+#[cfg(all(
+    feature = "amdgpu-port",
+    feature = "metal-linked",
+    not(test),
+    not(stela_vulkan_amd)
 ))]
 const AMD_VULKAN: Option<crate::metal::native::Driver> = None;
 
@@ -193,16 +359,25 @@ pub static INTEL: GpuStack = GpuStack {
         driver: "xe",
         admits: crate::xe::admits,
         // GTTMMADR (`regs/xe_bars.h`): the registers, then the GTT.
-        registers: 0,
+        registers: |_| 0,
+        // `xe_vram.c`: `devm_ioremap_wc(io_start, io_size)` of LMEMBAR, BAR 2.
+        aperture: Some(2),
+        resets_itself: false,
         // The platform's `dma_mask_size` (`xe_pci.c`), which
         // `xe_set_dma_info` sets as the mask.
         dma_bits: crate::xe::dma_bits,
         // The platform's `is_dgfx`.
         integrated: crate::xe::integrated,
         probed_integrated: None,
+        discovered_integrated: None,
         chip: crate::xe::query::chip,
         memory_bytes: crate::xe::query::memory_bytes,
         reset: None,
+        describe: None,
+        version: versions::XE,
+        reads_rom: true,
+        unloads_on_boot_cpu: false,
+        pages_bounded: false,
     },
     #[cfg(feature = "metal")]
     metal: Some(crate::metal::intel::ADMISSION),
@@ -210,18 +385,39 @@ pub static INTEL: GpuStack = GpuStack {
     vulkan: None,
 };
 
+/// Why Linux did not start: its error, and the command-line word it
+/// refused or the parameter that refused its value, when one did.
+#[cfg(feature = "linux-drm")]
+#[derive(Clone, Debug)]
+pub struct StartError {
+    pub errno: stela_linux::owner::Errno,
+    pub rejected: Option<alloc::string::String>,
+}
+
+#[cfg(feature = "linux-drm")]
+impl core::fmt::Display for StartError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "errno {}", -self.errno)?;
+        match &self.rejected {
+            Some(word) => write!(f, ", refusing \"{word}\" on its command line"),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Brings Linux up and registers every kernel driver built into the image,
 /// stopping at the first stage that fails. Linux then matches each presented
 /// function against the registered drivers' own ID tables, so one image
 /// serves every vendor's devices and registration is not per stack.
 /// `command_line` is Linux's: space-separated `module.parameter=value` words
-/// that set the built-in drivers' parameters before any of them registers.
+/// that set the built-in drivers' parameters before any of them registers
+/// ([`crate::command_line`]).
 ///
 /// # Safety
 /// On the canonical Linux owner's original managed task after Initial and
 /// SRCU startup have completed, once per environment. Initcalls may sleep.
 #[cfg(feature = "linux-drm")]
-pub unsafe fn start_kernel(command_line: &str) -> Result<(), stela_linux::owner::Errno> {
+pub unsafe fn start_kernel(command_line: &str) -> Result<(), StartError> {
     unsafe extern "C" {
         /// The build's one registration image (`build/image.rs`).
         static stela_linux_gpu_image: c_void;
@@ -230,21 +426,33 @@ pub unsafe fn start_kernel(command_line: &str) -> Result<(), stela_linux::owner:
             command_line: *const u8,
             length: usize,
             registry: *mut *mut c_void,
+            rejected: *mut u8,
+            rejected_size: usize,
         ) -> core::ffi::c_int;
     }
     let mut registry = core::ptr::null_mut();
+    let mut rejected = [0u8; 128];
     // SAFETY: the caller's contract; the image is the build's, the registry
     // copies the command line, and its state lasts as long as what it started.
+    // The start writes at most `rejected.len()` bytes, NUL-terminated.
     match unsafe {
         stela_linux_start(
             &raw const stela_linux_gpu_image,
             command_line.as_ptr(),
             command_line.len(),
             &raw mut registry,
+            rejected.as_mut_ptr(),
+            rejected.len(),
         )
     } {
         0 => Ok(()),
-        error => Err(error),
+        errno => Err(StartError {
+            errno,
+            rejected: core::ffi::CStr::from_bytes_until_nul(&rejected)
+                .ok()
+                .map(|word| word.to_string_lossy().into_owned())
+                .filter(|word| !word.is_empty()),
+        }),
     }
 }
 
@@ -285,7 +493,7 @@ impl GpuStack {
 
 /// [`GpuStack::claim_order`] of a GPU that draws or not and is integrated,
 /// discrete or not known before its probe.
-fn claim_rank(draws: bool, integrated: Option<bool>) -> u8 {
+pub(crate) fn claim_rank(draws: bool, integrated: Option<bool>) -> u8 {
     match (draws, integrated) {
         (true, Some(false)) => 0,
         (true, None) => 1,
@@ -479,6 +687,7 @@ mod tests {
             vendor: Vendor::from_pci(vendor),
             device: 0x1234,
             class: [3, 0, 0],
+            revision: 0,
         }
     }
 
@@ -607,6 +816,18 @@ mod tests {
         integrated.device = 0x13c0;
         assert_eq!(AMD.kernel.table_integrated(&integrated), None);
         assert!(claim_rank(true, None) > claim_rank(true, Some(false)));
+        // An APU the table names by ID and flags, Renoir, is integrated
+        // before its probe; its registers are in BAR 5.
+        integrated.device = 0x1636;
+        assert_eq!(AMD.kernel.table_integrated(&integrated), Some(true));
+        assert_eq!((AMD.kernel.registers)(&integrated), 5);
+        // amdgpu resets its GPUs at its probe; nouveau and xe do not.
+        assert!(AMD.kernel.resets_itself);
+        assert!(
+            STACKS
+                .iter()
+                .all(|stack| stack.kernel.resets_itself == (stack.vendor == Vendor::Amd))
+        );
     }
 
     #[test]
@@ -710,8 +931,97 @@ mod tests {
         flags.set(1 | 1 << 5);
         assert_eq!((reset.state)(&mut answer, 7), Some(ResetState::Resetting));
         assert_eq!(asked[..2], [(0xc010_6442, 1, 0), (0xc010_6442, 4, 7)]);
+        // A lost device's reopen waits while the reset runs, at most
+        // RESET_WAIT_SECONDS, and runs once it ended.
+        let mut wait = ResetWait::default();
+        let resetting = Some(ResetState::Resetting);
+        assert!(wait.wait(resetting, 100, 10).is_some());
+        assert!(wait.wait(resetting, 100 + 299, 10).is_some());
+        assert_eq!(wait.wait(resetting, 100 + 300, 10), None);
+        // A reopen past the wait is refused while the reset still runs.
+        assert_eq!(
+            ResetState::Resetting.refuses_reopen(),
+            Some(RESET_DID_NOT_END)
+        );
+        assert!(RESET_DID_NOT_END.contains(&alloc::format!("{RESET_WAIT_SECONDS} s")));
+        for ended in [ResetState::Running, ResetState::Reset] {
+            assert_eq!(wait.wait(Some(ended), 1000, 10), None);
+            assert_eq!(ended.refuses_reopen(), None);
+        }
+        // A later reset waits from its own start; a watch that answers
+        // nothing holds nothing back; without a clock no wait is made.
+        assert!(wait.wait(resetting, 5000, 10).is_some());
+        assert_eq!(wait.wait(None, 5001, 10), None);
+        assert_eq!(ResetWait::default().wait(resetting, 7, 0), None);
         let mut refuse = |_: u32, _: *mut c_void| -22;
         assert_eq!((reset.watch)(&mut refuse), None);
         assert_eq!((reset.state)(&mut refuse, 7), None);
+    }
+
+    /// A claim touches the expansion ROM and hands over the firmware's
+    /// option ROM only for a driver that reads its video BIOS there; the
+    /// released NVIDIA stack's claim does neither, as before.
+    #[test]
+    fn only_a_driver_that_reads_its_rom_gets_the_rom_bar_and_the_option_rom() {
+        assert!(!NVIDIA.kernel.reads_rom);
+        #[cfg(feature = "amdgpu-port")]
+        assert!(AMD.kernel.reads_rom);
+        #[cfg(feature = "xe-port")]
+        assert!(INTEL.kernel.reads_rom);
+    }
+
+    /// A stop on the boot CPU unloads the GPUs there only when every bound
+    /// GPU's driver unloads from such a stop: the released NVIDIA stack
+    /// keeps its firmware running there, as before, an AMD GPU alone is
+    /// unloaded, and an AMD GPU beside an NVIDIA one is not.
+    #[test]
+    fn a_stop_on_the_boot_cpu_unloads_only_drivers_shown_to_unload_there() {
+        assert_eq!(kept_from_boot_cpu_unload(core::iter::empty()), None);
+        assert_eq!(kept_from_boot_cpu_unload([&NVIDIA.kernel]), Some("nouveau"));
+        #[cfg(feature = "amdgpu-port")]
+        {
+            assert_eq!(kept_from_boot_cpu_unload([&AMD.kernel]), None);
+            assert_eq!(
+                kept_from_boot_cpu_unload([&AMD.kernel, &NVIDIA.kernel]),
+                Some("nouveau")
+            );
+        }
+        #[cfg(feature = "xe-port")]
+        assert_eq!(kept_from_boot_cpu_unload([&INTEL.kernel]), Some("xe"));
+    }
+
+    /// Linux's pages are held to the heap's spare only where every GPU that
+    /// starts has a driver the heap's own need was measured beside: an
+    /// NVIDIA GPU, alone or beside an AMD one, keeps what every boot gave
+    /// it, and with no GPU there is nothing to bound.
+    #[test]
+    fn pages_are_bounded_only_beside_drivers_the_heap_was_measured_with() {
+        assert!(!pages_bounded(core::iter::empty()));
+        assert!(!pages_bounded([&NVIDIA.kernel]));
+        #[cfg(feature = "amdgpu-port")]
+        {
+            assert!(pages_bounded([&AMD.kernel]));
+            assert!(pages_bounded([&AMD.kernel, &AMD.kernel]));
+            assert!(!pages_bounded([&NVIDIA.kernel, &AMD.kernel]));
+        }
+        #[cfg(feature = "xe-port")]
+        assert!(!pages_bounded([&INTEL.kernel]));
+    }
+
+    /// Every stack names its driver's DRM version without a client: the
+    /// build read it from the driver's source, which this checkout holds.
+    #[test]
+    fn each_drivers_version_is_known_without_opening_its_gpu() {
+        for stack in STACKS {
+            let (major, minor, patch) = stack
+                .kernel
+                .version
+                .unwrap_or_else(|| panic!("{}'s version", stack.kernel.driver));
+            assert!(
+                major >= 1,
+                "{} {major}.{minor}.{patch}",
+                stack.kernel.driver
+            );
+        }
     }
 }

@@ -382,13 +382,15 @@ impl UsbPort {
 /// What the native hub carries besides the keyboard and pointer.
 #[derive(Default)]
 pub struct UsbCables {
-    /// Host disks, each a USB mass storage device (at most five with a
-    /// network adapter, six without).
+    /// Host disks, each a USB mass storage device.
     pub disks: Vec<Box<dyn BlockDevice>>,
     /// A USB Ethernet adapter with this station address.
     pub network: Option<Mac>,
     /// A USB Bluetooth controller.
     pub bluetooth: Option<UsbBluetooth>,
+    /// A USB Audio Class 2 speaker the host plays
+    /// (`crate::usb::audio::Audio`).
+    pub audio: bool,
 }
 
 /// The USB Bluetooth controller on the native hub.
@@ -403,20 +405,21 @@ pub enum UsbBluetooth {
 
 impl UsbCables {
     /// The disks the hub has ports for beside the keyboard and pointer and,
-    /// with `network` and `bluetooth`, the Ethernet adapter and Bluetooth
-    /// controller.
-    pub const fn disk_ports(network: bool, bluetooth: bool) -> usize {
-        hub::MAX_PORTS - 1 - network as usize - bluetooth as usize
+    /// with `network`, `bluetooth` and `audio`, the Ethernet adapter,
+    /// Bluetooth controller and speaker.
+    pub const fn disk_ports(network: bool, bluetooth: bool, audio: bool) -> usize {
+        hub::MAX_PORTS - 1 - network as usize - bluetooth as usize - audio as usize
     }
 }
 
 /// The functions on the native hub's ports: the keyboard and pointer on
-/// port 1, then the Ethernet adapter and Bluetooth controller when there are
-/// any, then one mass storage device per host disk.
+/// port 1, then the Ethernet adapter, Bluetooth controller and speaker when
+/// there are any, then one mass storage device per host disk.
 struct Attachments {
     input: Peripheral,
     network: Option<Ecm>,
     bluetooth: Option<Hci>,
+    audio: Option<crate::usb::audio::Audio>,
     disks: Vec<MassStorage>,
 }
 
@@ -424,6 +427,7 @@ impl hub::Ports for Attachments {
     fn count(&self) -> usize {
         1 + usize::from(self.network.is_some())
             + usize::from(self.bluetooth.is_some())
+            + usize::from(self.audio.is_some())
             + self.disks.len()
     }
     fn speed(&self, port: usize) -> Speed {
@@ -433,16 +437,26 @@ impl hub::Ports for Attachments {
         let input = core::iter::once(&mut self.input as &mut dyn Function);
         let network = self.network.iter_mut().map(|f| f as &mut dyn Function);
         let bluetooth = self.bluetooth.iter_mut().map(|f| f as &mut dyn Function);
+        let audio = self.audio.iter_mut().map(|f| f as &mut dyn Function);
         let disks = self.disks.iter_mut().map(|f| f as &mut dyn Function);
-        let mut functions = input.chain(network).chain(bluetooth).chain(disks);
+        let mut functions = input
+            .chain(network)
+            .chain(bluetooth)
+            .chain(audio)
+            .chain(disks);
         functions.nth(port).expect("a port of the hub's count")
     }
     fn function_ref(&self, port: usize) -> &dyn Function {
         let input = core::iter::once(&self.input as &dyn Function);
         let network = self.network.iter().map(|f| f as &dyn Function);
         let bluetooth = self.bluetooth.iter().map(|f| f as &dyn Function);
+        let audio = self.audio.iter().map(|f| f as &dyn Function);
         let disks = self.disks.iter().map(|f| f as &dyn Function);
-        let mut functions = input.chain(network).chain(bluetooth).chain(disks);
+        let mut functions = input
+            .chain(network)
+            .chain(bluetooth)
+            .chain(audio)
+            .chain(disks);
         functions.nth(port).expect("a port of the hub's count")
     }
 }

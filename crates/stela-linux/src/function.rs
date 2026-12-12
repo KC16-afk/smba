@@ -88,8 +88,21 @@ pub struct Region {
     pub flags: u64,
 }
 
+/// A port above a function (`struct stela_linux_pci_port`), as its owner
+/// read it: its address and its first 256 bytes of configuration, which
+/// hold its PCI Express link's speeds and width.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Port {
+    pub bus: c_uint,
+    pub devfn: c_uint,
+    pub config: [u32; 64],
+}
+
+const _: () = assert!(size_of::<Port>() == 264);
+
 /// Where a function sits.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct Placement {
     pub bus: u8,
     pub devfn: u8,
@@ -101,6 +114,15 @@ pub struct Placement {
     /// apart from the function, which Linux keeps as `pci_dev::rom`. Empty
     /// for none. The attach copies it.
     pub rom: &'static [u8],
+    /// The function's expansion ROM BAR where its owner placed it, decoding
+    /// off, which Linux keeps as `PCI_ROM_RESOURCE` for `pci_map_rom`. Size
+    /// 0 for none.
+    pub rom_bar: Region,
+    /// The ports between the function and its root complex, nearest first:
+    /// Linux code reads its link from them (`stela_linux_pci_upstream`),
+    /// never writes them. Empty for a function on a root bus. The attach
+    /// copies them.
+    pub upstream: Vec<Port>,
 }
 
 /// A function's MSI capability (PCI Local Bus 3.0 6.8.1), one message at most.
@@ -191,9 +213,14 @@ struct RawFunction {
     enroll: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
     rom: *const u8,
     rom_length: usize,
+    rom_bar: Region,
+    upstream: *const Port,
+    upstream_count: usize,
 }
 
-const _: () = assert!(size_of::<RawFunction>() == 256);
+const _: () = assert!(size_of::<RawFunction>() == 296);
+const _: () = assert!(core::mem::offset_of!(RawFunction, upstream) == 280);
+const _: () = assert!(core::mem::offset_of!(RawFunction, rom_bar) == 256);
 const _: () = assert!(core::mem::offset_of!(RawFunction, rom_length) == 248);
 const _: () = assert!(core::mem::offset_of!(RawFunction, enroll) == 232);
 const _: () = assert!(core::mem::offset_of!(RawFunction, release_context) == 224);
@@ -254,9 +281,23 @@ unsafe extern "C" {
     fn stela_linux_pci_shutdown(device: *mut c_void);
     fn stela_linux_pci_remove_device(device: *mut c_void);
     fn stela_linux_pci_quarantined_functions() -> u64;
+    fn stela_linux_pci_screen_ended_at(bus: c_uint, devfn: c_uint) -> *const c_char;
     fn stela_linux_fatal(message: *const c_char) -> !;
     fn stela_linux_page_dma_pin(physical: u64) -> *mut c_void;
     fn stela_linux_page_dma_unpin(pin: *mut c_void);
+}
+
+/// The step of its driver that ended the picture the firmware left on the
+/// outputs of the function at `bus` and `devfn`: a reset of it, or the start
+/// of its display engine (`stela_linux_pci_screen_ended`). None while no
+/// step did. Any processor may ask, at a stop too: a step, once named, never
+/// changes.
+pub fn screen_ended(bus: u8, devfn: u8) -> Option<&'static core::ffi::CStr> {
+    // SAFETY: the C side only reads its table, whose steps are string
+    // literals that live for the boot.
+    let why = unsafe { stela_linux_pci_screen_ended_at(c_uint::from(bus), c_uint::from(devfn)) };
+    // SAFETY: a non-null step is a NUL-terminated literal of the image.
+    (!why.is_null()).then(|| unsafe { core::ffi::CStr::from_ptr(why) })
 }
 
 /// Functions whose final device reference ended outside their original
@@ -870,6 +911,9 @@ impl<H: Host> Attached<H> {
             enroll: catalogued.then_some(enroll::<H>),
             rom: placement.rom.as_ptr(),
             rom_length: placement.rom.len(),
+            rom_bar: placement.rom_bar,
+            upstream: placement.upstream.as_ptr(),
+            upstream_count: placement.upstream.len(),
         };
         let mut error = 0;
         // SAFETY: caller's attach contract; C copies the table and returns a

@@ -31,6 +31,7 @@ static void atomic_minimum_us(u64 minimum)
     if (!owner->services->minimum_delay_us)
         stela_linux_fatal("missing actual atomic minimum provider");
     owner->services->minimum_delay_us(owner->context, minimum);
+    stela_linux_delay_point();
 }
 
 /* The request's own shape is Stela's contract with its callers; a bad one

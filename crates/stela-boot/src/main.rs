@@ -22,7 +22,6 @@ use uefi::{
     boot::{AllocateType, MemoryType},
     mem::memory_map::MemoryMap,
 };
-#[cfg(feature = "diagnostics")]
 mod audio_check;
 mod boot_exit;
 mod choice;
@@ -30,6 +29,7 @@ mod console;
 mod cpu;
 mod engine;
 mod entropy;
+mod fch_watchdog;
 mod file_kind;
 mod firmware;
 mod handoff;
@@ -57,6 +57,7 @@ mod pci_io;
 mod random;
 mod selection;
 mod serial;
+mod stack_switch;
 mod status;
 mod stop;
 mod stop_record;

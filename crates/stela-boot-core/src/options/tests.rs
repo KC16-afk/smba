@@ -39,9 +39,163 @@ fn diagnostic_options_are_typed() {
             "--system --native-cores 2 --native-shared-check",
             "--native-shared-check",
         ),
+        ("--system --gpu-check", "--gpu-check"),
+        ("--system --restart-at-stop", "--restart-at-stop"),
+        ("--system --wifi home --wifi-check", "--wifi-check"),
     ] {
         assert_eq!(System::parse(text).unwrap().diagnostic_option(), Some(flag));
     }
+}
+
+#[test]
+fn the_wifi_check_needs_a_network_round_trips_and_is_given_once() {
+    for text in [
+        "--system --wifi home --wifi-check",
+        "--system --wifi Home%20Net --wifi-country ID --wifi-check --restart-at-stop",
+    ] {
+        let options = System::parse(text).unwrap();
+        assert!(options.wifi_check, "{text}");
+        assert_eq!(System::parse(&options.to_string()), Ok(options), "{text}");
+    }
+    assert!(!System::default().wifi_check);
+    assert_eq!(
+        System::parse("--system --wifi home --wifi-check --wifi-check").unwrap_err(),
+        Error::DuplicateWifiCheck
+    );
+    assert_eq!(
+        System::parse("--system --wifi-check").unwrap_err(),
+        Error::Constraint(Constraint::WifiDependency)
+    );
+}
+
+#[test]
+fn the_wifi_check_channel_names_a_tuned_channel_round_trips_and_needs_the_check() {
+    for (text, primary, width, center) in [
+        (
+            "--system --wifi home --wifi-check --wifi-check-channel 36/80",
+            36,
+            80,
+            42,
+        ),
+        (
+            "--system --wifi home --wifi-check --wifi-check-channel 6/20",
+            6,
+            20,
+            6,
+        ),
+        (
+            "--system --wifi home --wifi-check --wifi-check-channel 6",
+            6,
+            20,
+            6,
+        ),
+        (
+            "--system --wifi home --wifi-check --wifi-check-channel 149/40",
+            149,
+            40,
+            151,
+        ),
+        (
+            "--system --wifi home --wifi-check --wifi-check-channel 11/40",
+            11,
+            40,
+            9,
+        ),
+        (
+            "--system --wifi home --wifi-check --wifi-check-channel 48/80",
+            48,
+            80,
+            42,
+        ),
+    ] {
+        let options = System::parse(text).unwrap();
+        let channel = options.wifi_check_channel.unwrap();
+        assert_eq!((channel.primary, channel.width), (primary, width), "{text}");
+        assert_eq!(channel.channel().unwrap().center(), center, "{text}");
+        assert_eq!(System::parse(&options.to_string()), Ok(options), "{text}");
+    }
+    assert_eq!(System::default().wifi_check_channel, None);
+    for word in [
+        "", "36/160", "6/80", "14/40", "37", "36/", "/80", "x/20", "300/20", "36/30",
+    ] {
+        assert_eq!(
+            System::parse(&format!(
+                "--system --wifi home --wifi-check --wifi-check-channel {word}"
+            ))
+            .unwrap_err(),
+            Error::WifiCheckChannel,
+            "{word:?}"
+        );
+    }
+    assert_eq!(
+        System::parse(
+            "--system --wifi home --wifi-check --wifi-check-channel 36/80 --wifi-check-channel 6"
+        )
+        .unwrap_err(),
+        Error::DuplicateWifiCheckChannel
+    );
+    assert_eq!(
+        System::parse("--system --wifi home --wifi-check-channel 36/80").unwrap_err(),
+        Error::Constraint(Constraint::WifiCheckChannelDependency)
+    );
+}
+
+#[test]
+fn the_wifi_check_recovery_stage_round_trips_and_needs_the_check() {
+    let text = "--system --wifi home --wifi-check --wifi-check-ser --network-check http://a/";
+    let options = System::parse(text).unwrap();
+    assert!(options.wifi_check_ser);
+    assert_eq!(System::parse(&options.to_string()), Ok(options));
+    assert!(!System::default().wifi_check_ser);
+    assert!(
+        !System::parse("--system --wifi home --wifi-check")
+            .unwrap()
+            .wifi_check_ser
+    );
+    assert_eq!(
+        System::parse("--system --wifi home --wifi-check --wifi-check-ser --wifi-check-ser")
+            .unwrap_err(),
+        Error::DuplicateWifiCheckSer
+    );
+    assert_eq!(
+        System::parse("--system --wifi home --wifi-check-ser").unwrap_err(),
+        Error::Constraint(Constraint::WifiCheckSerDependency)
+    );
+}
+
+#[test]
+fn restart_at_stop_round_trips_beside_a_check_and_is_given_once() {
+    for text in [
+        "--system --restart-at-stop",
+        "--system --gpu-check --restart-at-stop",
+        &format!("--system --storage {DISK} --external-disks --restart-at-stop"),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert!(options.restart_at_stop, "{text}");
+        assert_eq!(System::parse(&options.to_string()), Ok(options), "{text}");
+    }
+    assert!(!System::default().restart_at_stop);
+    assert_eq!(
+        System::parse("--system --restart-at-stop --restart-at-stop").unwrap_err(),
+        Error::DuplicateRestartAtStop
+    );
+}
+
+#[test]
+fn the_gpu_check_round_trips_beside_a_boot_and_is_given_once() {
+    for text in [
+        "--system --gpu-check",
+        &format!("--system --storage {DISK} --external-disks --gpu-check"),
+    ] {
+        let options = System::parse(text).unwrap();
+        assert!(options.gpu_check, "{text}");
+        assert_eq!(System::parse(&options.to_string()), Ok(options), "{text}");
+    }
+    assert!(!System::default().gpu_check);
+    assert_eq!(
+        System::parse("--system --gpu-check --gpu-check").unwrap_err(),
+        Error::DuplicateGpuCheck
+    );
 }
 
 #[test]

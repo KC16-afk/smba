@@ -41,6 +41,7 @@ mod network_check;
 mod preboot;
 mod report;
 mod storage;
+mod vfio;
 
 /// `isa-debug-exit` reports `(code << 1) | 1`; a timeout reports 124.
 const TIMEOUT_EXIT: u8 = 124;
@@ -114,22 +115,20 @@ enum Scenario {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Build `stela.efi` with its NVK GPU stack and guest components.
+    /// Build `stela.efi` with its GPU stacks and guest components: NVK
+    /// over nouveau, and, outside a release, amdgpu, whose GPUs draw on
+    /// RADV where the image's Mesa build holds it ([`linked_features`]).
     Build {
         #[arg(long)]
         release: bool,
+        /// A test image: release code without cross-crate LTO, in parallel
+        /// codegen units and incremental (stela-boot's `profile.fast`), so
+        /// a change rebuilds in minutes.
+        #[arg(long, conflicts_with = "release")]
+        fast: bool,
         /// Include authored hardware fixtures in the mount.
         #[arg(long)]
         diagnostics: bool,
-        /// Carry amdgpu beside nouveau and the image's Mesa drivers, for a
-        /// Radeon RX 9070 (Navi 48) or RX 6800-6950 XT (Navi 21): amdgpu
-        /// binds it in the Linux environment.
-        #[arg(long, conflicts_with = "radv")]
-        amdgpu: bool,
-        /// Carry amdgpu and require RADV among the image's Mesa drivers:
-        /// amdgpu binds the GPU and RADV backs the Metal device over it.
-        #[arg(long)]
-        radv: bool,
     },
     /// Boot `stela.efi` with an ARM image in x86 QEMU.
     Run(Box<Run>),
@@ -260,10 +259,15 @@ pub struct Run {
     #[arg(long, value_enum)]
     iommu: Option<Iommu>,
     /// Hand the mount a physical GPU through VFIO: this PCI function of the
-    /// host (such as `0000:01:00.0`) and the other functions of its slot, in
-    /// a slot of their own behind a PCIe root port. The emulated VGA stays as
-    /// the firmware's display, for a card with no monitor; one with a monitor
-    /// takes the display. `xtask/scripts/vfio-gpu.sh` binds it for a run.
+    /// host (such as `0000:01:00.0`) and the functions of its slot that
+    /// belong to its GPU (a discrete card's whole slot, an integrated GPU's
+    /// display and HD audio), in a slot of their own behind a PCIe root
+    /// port. The emulated VGA stays as the firmware's display, for a card
+    /// with no monitor; one with a monitor takes the display.
+    /// `xtask/scripts/vfio-gpu.sh` binds it for a run.
+    /// The host's ACPI VFCT table, which holds an integrated AMD GPU's video
+    /// BIOS, joins the run's ACPI tables when it holds a lent function's;
+    /// `STELA_HOST_VFCT` names a readable copy, which vfio-gpu.sh makes.
     #[arg(long, requires = "kvm", conflicts_with = "iommu", value_parser = parse_pci_function)]
     vfio_gpu: Option<String>,
     /// Boot an existing USB disk image, such as a copy of a stick `stela
@@ -500,21 +504,20 @@ pub fn run(command: Command) -> Result<ExitCode> {
     match command {
         Command::Build {
             release,
+            fast,
             diagnostics,
-            amdgpu,
-            radv,
         } => {
             crate::gpu::fetch::fetch(false)?;
             crate::gpu::build_nvk(crate::gpu::default_jobs())?;
-            let gpu = if radv {
-                crate::gpu::require_vulkan_driver("amd")?;
-                Gpu::Radv
-            } else if amdgpu {
-                Gpu::Amdgpu
+            let profile = if fast {
+                Profile::Fast
             } else {
-                Gpu::Nvk
+                Profile::of(release)
             };
-            println!("{}", build_for_boot(release, diagnostics, gpu)?.display());
+            println!(
+                "{}",
+                build_for_boot(profile, diagnostics, Gpu::Linked)?.display()
+            );
             Ok(ExitCode::SUCCESS)
         }
         Command::Run(arguments) => launch(*arguments),
@@ -523,7 +526,31 @@ pub fn run(command: Command) -> Result<ExitCode> {
 
 pub fn build(release: bool) -> Result<PathBuf> {
     crate::gpu::build_nvk(crate::gpu::default_jobs())?;
-    build_with_diagnostics(release, false, Gpu::Nvk)
+    build_with_diagnostics(Profile::of(release), false, Gpu::Linked)
+}
+
+/// The Cargo profile `stela.efi` is built with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Debug,
+    Release,
+    /// stela-boot's `profile.fast`: a test image, without cross-crate LTO.
+    Fast,
+}
+
+impl Profile {
+    fn of(release: bool) -> Self {
+        if release { Self::Release } else { Self::Debug }
+    }
+
+    /// Its directory under the target's.
+    fn directory(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Release => "release",
+            Self::Fast => "fast",
+        }
+    }
 }
 
 /// The GPU drivers a `stela.efi` carries beyond its Linux environment.
@@ -531,18 +558,22 @@ pub fn build(release: bool) -> Result<PathBuf> {
 enum Gpu {
     /// None: nouveau binds nothing without NVK.
     None,
-    /// NVK, NIR and NAK over nouveau, from `cargo xtask gpu nvk`.
-    Nvk,
-    /// amdgpu beside NVK: the GPU claims run in an image with the Mesa
-    /// drivers.
-    Amdgpu,
-    /// amdgpu with RADV, ACO and NIR among the image's Mesa drivers.
-    Radv,
+    /// The image's Mesa drivers and kernel drivers ([`linked_features`]).
+    Linked,
 }
 
-fn build_for_boot(release: bool, diagnostics: bool, gpu: Gpu) -> Result<PathBuf> {
-    let built = build_with_diagnostics(release, diagnostics, gpu)?;
-    if !release {
+/// stela-boot's features for an image with its Mesa drivers: NVK over
+/// nouveau, and, outside a release, amdgpu. Which GPUs draw is then the
+/// image's own detection: AMD's stack gives RADV where `gpu nvk` built it
+/// (`stela_vulkan_amd`), and otherwise its GPUs show frames another GPU
+/// draws. A release leaves the AMD port and its firmware out.
+pub(crate) fn linked_features(release: bool) -> &'static str {
+    if release { "nvk" } else { "nvk,amdgpu" }
+}
+
+fn build_for_boot(profile: Profile, diagnostics: bool, gpu: Gpu) -> Result<PathBuf> {
+    let built = build_with_diagnostics(profile, diagnostics, gpu)?;
+    if profile == Profile::Debug {
         return Ok(built);
     }
     let image = built.with_file_name("stela-deploy.efi");
@@ -585,7 +616,7 @@ pub fn vram_cap(set: bool, shipped: bool) -> Result<bool> {
     Ok(set)
 }
 
-fn build_with_diagnostics(release: bool, diagnostics: bool, gpu: Gpu) -> Result<PathBuf> {
+fn build_with_diagnostics(profile: Profile, diagnostics: bool, gpu: Gpu) -> Result<PathBuf> {
     let mut command = cargo();
     command.args(["build", "--locked", "--manifest-path", BOOT_MANIFEST]);
     command.args(["--target", BOOT_TARGET, "--target-dir", BOOT_TARGET_DIR]);
@@ -594,14 +625,8 @@ fn build_with_diagnostics(release: bool, diagnostics: bool, gpu: Gpu) -> Result<
     }
     match gpu {
         Gpu::None => {}
-        Gpu::Nvk => {
-            command.args(["--features", "nvk"]);
-        }
-        Gpu::Amdgpu => {
-            command.args(["--features", "nvk,amdgpu"]);
-        }
-        Gpu::Radv => {
-            command.args(["--features", "radv"]);
+        Gpu::Linked => {
+            command.args(["--features", linked_features(crate::tools::release_build())]);
         }
     }
     // A test build that holds the Metal device to that much device memory.
@@ -611,16 +636,21 @@ fn build_with_diagnostics(release: bool, diagnostics: bool, gpu: Gpu) -> Result<
     )? {
         command.args(["--features", "vram-cap"]);
     }
-    if release {
-        command.arg("--release");
+    match profile {
+        Profile::Debug => {}
+        Profile::Release => {
+            command.arg("--release");
+        }
+        Profile::Fast => {
+            command.args(["--profile", "fast"]);
+        }
     }
     crate::clang::toolset()?.apply(&mut command);
     exec(&mut command)?;
-    let profile = if release { "release" } else { "debug" };
     Ok(root()
         .join(BOOT_TARGET_DIR)
         .join(BOOT_TARGET)
-        .join(profile)
+        .join(profile.directory())
         .join("stela.efi"))
 }
 
@@ -778,7 +808,7 @@ fn launch(arguments: Run) -> Result<ExitCode> {
     let attached = storage_disks(&arguments.storage_disk, &arguments.storage_serial)?;
     let image = match &arguments.image {
         Some(image) => image.clone(),
-        None => build_for_boot(true, true, Gpu::None)?,
+        None => build_for_boot(Profile::Release, true, Gpu::None)?,
     };
     let paths = storage::Paths::new(arguments.output.clone());
     if paths.output.exists() {
@@ -879,7 +909,7 @@ fn launch(arguments: Run) -> Result<ExitCode> {
         &mut command,
     );
     machine::attach_display(&arguments, bundle, &mut command);
-    machine::attach_vfio_gpu(&arguments, &mut command)?;
+    vfio::attach(&arguments, &mut command)?;
     machine::attach_audio(&arguments, &mut command);
     network::attach(&arguments, &paths.output, &mut command)?;
     machine::attach_usb(&arguments, &mut command);

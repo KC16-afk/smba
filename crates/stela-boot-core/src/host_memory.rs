@@ -117,6 +117,222 @@ pub const PACK_FLOOR: u64 = 64 * MIB;
 /// reserving the parts, beyond the pack itself: the pack's placement page,
 /// the storage drivers' rings and the firmware ranges' rounding to 2 MiB.
 const PACK_MARGIN: u64 = 16 * MIB;
+/// Free host RAM bytes per byte of the share an integrated GPU, which has
+/// no memory of its own past its carve-out, takes for its pages. Linux and
+/// Windows let such a GPU map up to half of RAM, and macOS on Apple silicon
+/// about two thirds, but those are limits on memory the system takes back
+/// under pressure; here the share is held from the guest for the boot, so
+/// it is a sixth: 2.6 GiB on a 16 GB PC, 5.2 GiB on a 32 GB PC, and the
+/// floor's 2.5 GiB below about 15 GiB free.
+const GPU_SHARE: u64 = 6;
+/// The share a macOS desktop needs. A 16 GiB VM's AMD integrated GPU (512
+/// MiB carve-out, 3272 MiB of GTT) held 2058 MiB of RADV's heaps after a
+/// sign-in and seven app launches, the guest holding 1326 MiB (`driver
+/// heaps use/budget/size: 277/1176/1176M/host 1781/2352/2352M/local`). A 12
+/// GiB VM's heaps held 489 MiB at the Metal device's first allocation and
+/// grew 1.22 bytes for each byte the guest held, to 1763 MiB for 1045 MiB,
+/// where its GTT, half of a 2 GiB share, ran out. The device budgets each
+/// allocation at 1.25 bytes of the share and keeps a sixteenth free
+/// (`metal::device::share` in the GPU crate), and Linux's own pages and the
+/// driver's first buffers take about 480 MiB of it, so the guest is told
+/// about (share - 480 MiB - share/16) * 0.8: 1.2 GiB of a 2 GiB share, short
+/// of the session above, and 1.5 GiB of 2.5 GiB, which holds it. A host
+/// that leaves the guest its floor only with less gets less, down to
+/// [`GPU_LEAST`], and says so.
+pub const GPU_FLOOR: u64 = 2560 * MIB;
+/// The most an integrated GPU's share grows to. A GPU whose firmware gives
+/// it a large carve-out (up to many GiB on recent processors) works in that
+/// beside the share; the guest keeps the rest of a large host.
+const GPU_CEILING: u64 = 8 * GIB;
+/// The least share Stela boots an integrated GPU's Metal device with:
+/// twice the 129 MiB of RADV's host heap the desktop above held, for its
+/// command buffers, uploads and mapped buffers. A host that cannot give it
+/// with the guest's floor is refused, as one short of the guest's floor is.
+const GPU_LEAST: u64 = 256 * MIB;
+
+/// What an integrated GPU that only shows the display (beside a discrete
+/// GPU that draws) takes of the heap beside its own needs: its driver's
+/// pages that its carve-out does not hold, and a few scanout and cursor
+/// buffers, 32 MiB each at 3840x2160. Linux's pages are not bounded then:
+/// the discrete GPU's system-memory buffers (TTM's system pages, a GTT,
+/// page tables) come from the heap as its floor was measured with.
+pub const DISPLAY_SHARE: u64 = 256 * MIB;
+
+/// What the heap's own allocations held at most beside an integrated GPU's
+/// pages: a 16 GiB VM's heap peaked at 4482 MiB with 2058 MiB of the driver's
+/// heaps in it, beside amdgpu and RADV. Where no share is planned and every
+/// GPU that starts has a driver this was measured beside
+/// ([`GpuPlan::bounded`]), Linux's pages (a discrete GPU's system-memory
+/// buffers, its evictions from VRAM, an integrated GPU that draws because
+/// the discrete one did not start) are held to what the heap holds past
+/// this ([`page_bound`]).
+pub const HEAP_OWN: u64 = 2424 * MIB;
+
+/// The least of the heap Linux's pages may hold where no share is planned,
+/// for heaps whose spare past [`HEAP_OWN`] is less (a floor heap at a small
+/// code window).
+pub const PAGES_LEAST: u64 = 384 * MIB;
+
+/// The page tables a driver's mapping of a whole device-memory aperture of
+/// `bytes` takes from the heap: Stela's page window maps device memory in
+/// 4 KiB pages, an 8-byte entry each (`bytes / 512`, 32 MiB for 16 GiB),
+/// and a directory entry for each table, in whole alignments.
+pub fn aperture_tables(bytes: u64) -> u64 {
+    let leaves = bytes.div_ceil(4096) * 8;
+    let directories = leaves.div_ceil(4096) * 8;
+    (leaves + directories).next_multiple_of(ALIGNMENT)
+}
+
+/// What the memory plan knows of the GPUs before the parts are sized: how
+/// they use the host's RAM, the page tables of the device-memory apertures
+/// their drivers map whole ([`aperture_tables`]), which the heap grows by,
+/// and whether Linux's pages are held to [`page_bound`] where no share is
+/// planned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuPlan {
+    pub memory: GpuMemory,
+    pub aperture: u64,
+    /// Every GPU that starts has a driver whose heap need beside it was
+    /// measured ([`HEAP_OWN`]), so Linux's pages are held to [`page_bound`]
+    /// where no share is planned ([`held_bound`]). Otherwise, as beside
+    /// nouveau and NVK, Linux takes the whole heap as its RAM and TTM keeps
+    /// its own limit, half of that, as every boot gave them before the
+    /// bound: a bound measured beside another driver could fail a session
+    /// that ran.
+    pub bounded: bool,
+}
+
+impl From<GpuMemory> for GpuPlan {
+    fn from(memory: GpuMemory) -> Self {
+        Self {
+            memory,
+            aperture: 0,
+            bounded: false,
+        }
+    }
+}
+
+/// The most bytes of pages Linux may hold at once under `sizes`, planned
+/// for `memory`: an integrated GPU's share where it draws
+/// ([`GpuMemory::Shared`]); otherwise what the heap region (its display
+/// reserve with it) holds past [`HEAP_OWN`], at least [`PAGES_LEAST`], so
+/// that a discrete GPU's system-memory pages fail their allocation before
+/// the heap runs out. Where [`held_bound`] holds Linux to it, the page
+/// catalog refuses more and TTM's limit is the same; an integrated GPU that
+/// draws without a share budgets its Metal device by it either way.
+pub fn page_bound(sizes: &Sizes, memory: GpuMemory) -> u64 {
+    match memory {
+        GpuMemory::Shared => sizes.gpu,
+        GpuMemory::Own | GpuMemory::Display => {
+            (sizes.heap + sizes.gpu)
+                .saturating_sub(HEAP_OWN)
+                .max(PAGES_LEAST)
+                .min(sizes.heap + sizes.gpu)
+                / ALIGNMENT
+                * ALIGNMENT
+        }
+    }
+}
+
+/// The bound the page catalog and TTM hold Linux's pages to under `sizes`
+/// for `plan`: the share where an integrated GPU draws, [`page_bound`] where
+/// no share is planned and the plan is [`GpuPlan::bounded`], else none.
+pub fn held_bound(sizes: &Sizes, plan: GpuPlan) -> Option<u64> {
+    match plan.memory {
+        GpuMemory::Shared => Some(sizes.gpu),
+        GpuMemory::Own | GpuMemory::Display => plan.bounded.then(|| page_bound(sizes, plan.memory)),
+    }
+}
+
+/// How the GPUs that start use the host's RAM, as the PCI census and the
+/// GPU stacks know it before the parts are sized (the selection's rule,
+/// `stela_driver_gpu::selection::memory`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuMemory {
+    /// No integrated GPU starts: a discrete GPU's system-memory pages come
+    /// from the heap, bounded by [`page_bound`] where the plan is
+    /// [`GpuPlan::bounded`].
+    Own,
+    /// An integrated GPU draws, sharing the host's RAM: the plan gives it a
+    /// share of its own beside the heap ([`Sizes::gpu`]), which bounds all
+    /// of Linux's pages.
+    Shared,
+    /// An integrated GPU only shows the display beside a discrete GPU that
+    /// draws: the heap grows by [`DISPLAY_SHARE`] ([`Sizes::gpu`]), and
+    /// Linux's pages are bounded by [`page_bound`] where the plan is
+    /// [`GpuPlan::bounded`], never by that reserve.
+    Display,
+}
+
+impl GpuMemory {
+    /// Whether [`Sizes::gpu`] is a share that alone bounds Linux's pages,
+    /// told to TTM at twice its size ([`page_bound`] for the others).
+    pub fn limits_pages(self) -> bool {
+        self == Self::Shared
+    }
+}
+
+impl GpuPlan {
+    /// The rule for the plan's line, for `sizes`.
+    pub fn describe(&self, sizes: &Sizes) -> alloc::string::String {
+        let mib = |bytes: u64| bytes >> 20;
+        let bound = page_bound(sizes, self.memory);
+        let past = alloc::format!(
+            "what the {}M heap holds past its own {}M (at least {}M)",
+            mib(sizes.heap + sizes.gpu),
+            mib(HEAP_OWN),
+            mib(PAGES_LEAST)
+        );
+        const UNBOUNDED: &str = "Linux takes the heap as its RAM and TTM its own limit, half of \
+            it, as the heap's own need was not measured beside every driver that starts";
+        let rule = match (self.memory, self.bounded) {
+            (GpuMemory::Own, true) => alloc::format!(
+                "no integrated GPU starts: Linux's pages, a discrete GPU's system-memory \
+                 buffers and its evictions from VRAM among them, come from the heap, at most \
+                 {}M of them, {past}; TTM's limit is the same, and an allocation past it fails \
+                 as the GPU's memory being full",
+                mib(bound),
+            ),
+            (GpuMemory::Own, false) => alloc::format!(
+                "no integrated GPU starts: Linux's pages, a discrete GPU's system-memory \
+                 buffers and its evictions from VRAM among them, come from the heap with no \
+                 bound of their own: {UNBOUNDED}"
+            ),
+            (GpuMemory::Shared, _) => alloc::format!(
+                "the integrated GPU draws: its share of {}M bounds all of Linux's pages, and \
+                 TTM's limit is twice it, so amdgpu's or xe's GTT is the share",
+                mib(sizes.gpu)
+            ),
+            (GpuMemory::Display, true) => alloc::format!(
+                "a discrete GPU draws and the integrated GPU shows the display: the heap takes \
+                 {}M more for the integrated GPU's driver and scanout; Linux's pages, the \
+                 discrete GPU's system-memory buffers among them, are at most {}M, {past}, \
+                 TTM's limit the same; should the discrete GPU not start and the integrated \
+                 one draw, its Metal device works in those {}M",
+                mib(sizes.gpu),
+                mib(bound),
+                mib(bound)
+            ),
+            (GpuMemory::Display, false) => alloc::format!(
+                "a discrete GPU draws and the integrated GPU shows the display: the heap takes \
+                 {}M more for the integrated GPU's driver and scanout; Linux's pages, the \
+                 discrete GPU's system-memory buffers among them, have no bound of their own: \
+                 {UNBOUNDED}; should the discrete GPU not start and the integrated one draw, \
+                 its Metal device budgets its allocations to {}M, {past}",
+                mib(sizes.gpu),
+                mib(bound)
+            ),
+        };
+        if sizes.aperture == 0 {
+            return rule;
+        }
+        alloc::format!(
+            "{rule}; the heap takes {}M more for the page tables of the device-memory \
+             apertures drivers map whole",
+            mib(sizes.aperture)
+        )
+    }
+}
 
 /// The engine heap's share (a fraction's denominator) that held compiled
 /// code beside the window before one budget held both: the blocks PEs
@@ -152,9 +368,19 @@ pub struct Sizes {
     /// ([`code_budget`]).
     pub kept: u64,
     pub pool: u64,
-    /// Free RAM after the three parts; Stela's stacks, tables and image
-    /// take a few more MiB of it.
+    /// Free RAM after the three parts and the GPU's share; Stela's stacks,
+    /// tables and image take a few more MiB of it.
     pub guest: u64,
+    /// The share of an integrated GPU ([`GpuMemory::Shared`]): the most
+    /// system memory Linux's pages hold at once, reserved beside the heap
+    /// and taken from the same region, on top of what the heap itself
+    /// needs. For one that only shows ([`GpuMemory::Display`]) its pages'
+    /// part of the heap; zero with no integrated GPU.
+    pub gpu: u64,
+    /// The page tables of the device-memory apertures drivers map whole
+    /// ([`GpuPlan::aperture`]), reserved beside the heap and taken from the
+    /// same region.
+    pub aperture: u64,
 }
 
 /// The DRAM the guest Mac reports and the host RAM it does not see.
@@ -186,11 +412,13 @@ pub fn guest_dram(installed: u64, backed: u64) -> GuestDram {
     }
 }
 
-/// Too little RAM for the guest's floor: `free` bytes, of `needed`.
+/// Too little RAM for the guest's floor (and an integrated GPU's least
+/// share): `free` bytes, of `needed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shortfall {
     pub free: u64,
     pub needed: u64,
+    pub gpu: GpuMemory,
 }
 
 impl Shortfall {
@@ -200,14 +428,25 @@ impl Shortfall {
         let needed = self.needed.div_ceil(GIB);
         let free = alloc::format!("{}.{}", self.free / GIB, self.free % GIB * 10 / GIB);
         let floor = GUEST_FLOOR / GIB;
+        let rest = match self.gpu {
+            GpuMemory::Own | GpuMemory::Display => "its own memory",
+            GpuMemory::Shared => "its own memory and the graphics built into the processor",
+        };
         refuse!(
             "this PC has {free} GB of RAM free; Stela needs at least {needed} GB free: \
-             {floor} GB for macOS and the rest for its own memory",
+             {floor} GB for macOS and the rest for {rest}",
             free = %free,
             needed = %needed,
-            floor = %floor
+            floor = %floor,
+            rest = %rest
         )
     }
+}
+
+/// The share an integrated GPU would take of `free` bytes with the guest's
+/// floor left aside: a [`GPU_SHARE`]th, within [`GPU_FLOOR`]..=[`GPU_CEILING`].
+fn gpu_target(free: u64) -> u64 {
+    (free / GPU_SHARE / ALIGNMENT * ALIGNMENT).clamp(GPU_FLOOR, GPU_CEILING)
 }
 
 /// The sizes for `free` host bytes and `runners` of the `cores` executors
@@ -230,20 +469,70 @@ impl Shortfall {
 ///   code - pool) / 64`, solved for `pool`; at least [`POOL_RUNNER_FLOOR`] per
 ///   runner, at most [`POOL_PER_RUNNER`] per sharer.
 ///
+/// A GPU that shares the host's RAM ([`GpuMemory::Shared`]) first takes its
+/// share ([`gpu_target`]), and the parts are sized as on a host with that
+/// much less: the GPU's memory is no more Stela's to translate in than the
+/// guest's. Where that leaves the guest under its floor, the share is the
+/// most that does not, down to [`GPU_LEAST`].
+///
 /// Then the window takes what the code kept beside it in the heap held
-/// ([`code_budget`]): the guest and the pool stay as decided.
+/// ([`code_budget`]): the guest, the pool and the GPU's share stay as
+/// decided.
 ///
 /// A guest share under [`GUEST_FLOOR`] is a [`Shortfall`].
-pub fn sizes(free: u64, cores: usize, runners: usize) -> Result<Sizes> {
-    let estimate = estimate(free, cores, runners)?;
-    if estimate.guest >= GUEST_FLOOR {
-        return Ok(code_budget(estimate));
+pub fn sizes(free: u64, cores: usize, runners: usize, gpu: impl Into<GpuPlan>) -> Result<Sizes> {
+    let gpu = gpu.into();
+    if let Some(sizes) = plan(free, cores, runners, gpu)? {
+        return Ok(code_budget(sizes));
     }
     let mut needed = free.next_multiple_of(NEEDED_STEP);
-    while estimate_guest(needed, cores, runners)? < GUEST_FLOOR {
+    while plan(needed, cores, runners, gpu)?.is_none() {
         needed += NEEDED_STEP;
     }
-    Err(Shortfall { free, needed }.refusal())
+    Err(Shortfall {
+        free,
+        needed,
+        gpu: gpu.memory,
+    }
+    .refusal())
+}
+
+/// [`sizes`], or `None` where the guest's floor (and the GPU's least
+/// share) does not fit.
+fn plan(free: u64, cores: usize, runners: usize, gpu: GpuPlan) -> Result<Option<Sizes>> {
+    let with_share = |share: u64| -> Result<Option<Sizes>> {
+        let sizes = estimate(
+            free.saturating_sub(share).saturating_sub(gpu.aperture),
+            cores,
+            runners,
+        )?;
+        Ok((sizes.guest >= GUEST_FLOOR).then_some(Sizes {
+            gpu: share,
+            aperture: gpu.aperture,
+            ..sizes
+        }))
+    };
+    let target = match gpu.memory {
+        GpuMemory::Own => return with_share(0),
+        GpuMemory::Shared => gpu_target(free.saturating_sub(gpu.aperture)),
+        // The display's pages where the guest keeps its floor beside them;
+        // a host too small for both gives them none, and they come from
+        // the heap.
+        GpuMemory::Display => {
+            return Ok(with_share(DISPLAY_SHARE)?.or(with_share(0)?));
+        }
+    };
+    // The most share up to the target that leaves the guest its floor, in
+    // whole alignments; the guest grows with the RAM the parts are sized
+    // for, so the first found from the top is the most.
+    let mut share = target;
+    while share >= GPU_LEAST {
+        if let Some(sizes) = with_share(share)? {
+            return Ok(Some(sizes));
+        }
+        share -= ALIGNMENT;
+    }
+    Ok(None)
 }
 
 /// The code window per runner past which a larger one cuts reinstalls
@@ -261,10 +550,17 @@ pub const SHARED_PER_RUNNER: u64 = 202 * MIB;
 /// parts are what they were while the pack held its budget, and the room
 /// goes to the code window (with its block records, [`HEAP_PER_WINDOW`] a
 /// window byte) and the guest ([`give_room`]).
-pub fn sizes_with_room(free: u64, cores: usize, runners: usize, room: u64) -> Result<Sizes> {
-    match sizes(free.saturating_sub(room), cores, runners) {
+pub fn sizes_with_room(
+    free: u64,
+    cores: usize,
+    runners: usize,
+    gpu: impl Into<GpuPlan>,
+    room: u64,
+) -> Result<Sizes> {
+    let gpu = gpu.into();
+    match sizes(free.saturating_sub(room), cores, runners, gpu) {
         Ok(sizes) => Ok(give_room(sizes, room, runners)),
-        Err(_) => sizes(free, cores, runners),
+        Err(_) => sizes(free, cores, runners, gpu),
     }
 }
 
@@ -341,10 +637,19 @@ fn code_budget(sizes: Sizes) -> Sizes {
 /// the guest's floor, after the pack and a margin for the loader's other
 /// allocations. Zero, below [`PACK_FLOOR`]: the parts and the guest come
 /// first, and the pack never makes a boot fail.
-pub fn pack_budget(free: u64, cores: usize, runners: usize) -> u64 {
+///
+/// An integrated GPU's whole share ([`gpu_target`] of what the pack leaves)
+/// comes before the pack: the pack never makes the GPU's share smaller.
+pub fn pack_budget(free: u64, cores: usize, runners: usize, gpu: impl Into<GpuPlan>) -> u64 {
+    let gpu = gpu.into();
     let mut budget = free / PACK_SHARE / ALIGNMENT * ALIGNMENT;
     while budget >= PACK_FLOOR {
-        let left = free.saturating_sub(budget + PACK_MARGIN);
+        let mut left = free.saturating_sub(budget + PACK_MARGIN + gpu.aperture);
+        match gpu.memory {
+            GpuMemory::Shared => left = left.saturating_sub(gpu_target(left)),
+            GpuMemory::Display => left = left.saturating_sub(DISPLAY_SHARE),
+            GpuMemory::Own => {}
+        }
         if estimate_guest(left, cores, runners).is_ok_and(|guest| guest >= GUEST_FLOOR) {
             return budget;
         }
@@ -466,6 +771,8 @@ fn split(free: u64, heap: u64, code: CodeReservation, cores: usize, runners: usi
         kept: kept_share(heap),
         pool,
         guest: rest.saturating_sub(pool),
+        gpu: 0,
+        aperture: 0,
     }
 }
 

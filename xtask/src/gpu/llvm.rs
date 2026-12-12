@@ -491,9 +491,6 @@ pub(super) fn build(toolchain: &Toolchain, jobs: u16, test: bool) -> Result<()> 
 
     let archive = build_directory("nvk").join("libstela-llvm.a");
     fs::create_dir_all(archive.parent().context("the archive's directory")?)?;
-    if archive.is_file() {
-        fs::remove_file(&archive)?;
-    }
     super::support::archive(
         &toolchain.archiver,
         &archive,
@@ -549,7 +546,11 @@ fn test_hosted(
     let sources = LIBC
         .iter()
         .map(|name| libc.join(format!("{name}.c")))
-        .chain([libc.join("tests/host.c"), tests.join("llvm_test.c")]);
+        .chain([
+            libc.join("tests/host.c"),
+            libc.join("tests/string.c"),
+            tests.join("llvm_test.c"),
+        ]);
     for source in sources {
         let stem = source.file_stem().unwrap_or_default().to_string_lossy();
         let object = output.join(format!("{stem}.o"));

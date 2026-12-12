@@ -30,7 +30,7 @@ use stela_drivers::gpu::metal::{
     device::{lifecycle::QuiesceStatus, pass_times},
     error::Error,
     native::{self, ExportedMemory, Loader, MemoryExporter, NativeBackend, pipeline_store},
-    open::{Attachment, Gpu, OpenError, PcieLink, open, reopen},
+    open::{Attachment, FIRST_SUBMISSION_NS, Gpu, OpenError, PcieLink, open, reopen},
     service::{
         JobSlice, REOPEN_FAILED, Served, ServiceHost, SharedService, identity::DeviceEpoch,
         wire::Status,
@@ -38,7 +38,7 @@ use stela_drivers::gpu::metal::{
     timing::{ExitWatch, Totals},
     vulkan::physical::PciBusInfo,
 };
-use stela_drivers::gpu::stack::ResetState;
+use stela_drivers::gpu::stack::{ResetState, ResetWait};
 use stela_linux::{
     client::Run,
     function::{dma_quarantine_status, quarantined_functions},
@@ -490,15 +490,19 @@ fn driver_message(text: &str) {
 }
 
 /// Logs what a guest call made or met, such as a render pipeline, once for
-/// each distinct note, with the heap's live bytes and high-water mark after
-/// it: a compile that raised the mark shows it against the note before.
+/// each distinct note, with the heap's live bytes, its size and its
+/// high-water mark after it: a compile that raised the mark shows it against
+/// the note before. An integrated GPU's memory note names its share of RAM
+/// itself; the heap's figures weigh it only where it has no share and its
+/// memory is the heap's.
 fn note(text: &str) {
     static SEEN: Seen<512> = Seen::new();
     if let Some(unheld) = SEEN.first_time(text) {
         let heap = crate::ALLOCATOR.usage();
         output::arguments(format_args!(
-            "GPU {text} heap={}M peak={}M{unheld}\n",
+            "GPU {text} heap={}M/{}M peak={}M{unheld}\n",
             heap.live >> 20,
+            heap.total >> 20,
             heap.peak >> 20
         ));
         report_peaks();
@@ -1195,7 +1199,11 @@ impl MemoryExporter for Exporter {
     }
 }
 
-fn service(gpu: &Gpu, stack: u64) -> Result<Arc<Shared>, OpenError> {
+fn service(
+    gpu: &Gpu,
+    stack: u64,
+    watch: Option<client::ResetWatch>,
+) -> Result<Arc<Shared>, OpenError> {
     let driver = gpu.stack.vulkan.as_ref().ok_or(Error::Invalid(
         "the GPU's stack drives displays only: it has no Vulkan driver",
     ))?;
@@ -1223,15 +1231,46 @@ fn service(gpu: &Gpu, stack: u64) -> Result<Arc<Shared>, OpenError> {
     let gpu = *gpu;
     // A lost device's channels are gone, so the next client gets a new one,
     // opened on the service's stack as the first was.
-    // SAFETY: as above.
-    let service = service.with_reopen(Box::new(move || unsafe {
-        reopen(loader, Box::new(Exporter), compiler, &gpu)
+    let service = service.with_reopen(Box::new(move || {
+        // Not while the kernel driver still resets the GPU once the wait
+        // below ended: that reopen fails, as any that cannot open.
+        if let Some(refused) = watch
+            .as_ref()
+            .and_then(client::ResetWatch::state)
+            .and_then(ResetState::refuses_reopen)
+        {
+            return Err(Error::Unsupported(refused));
+        }
+        // SAFETY: as above.
+        unsafe { reopen(loader, Box::new(Exporter), compiler, &gpu) }
     }));
+    // While the kernel driver resets the GPU, a reopen waits, at most
+    // `RESET_WAIT_SECONDS`: the connection that asked reports why, and the
+    // next one asks again. A wait is no failed reopen.
+    let service = match watch {
+        Some(watch) => {
+            let mut wait = ResetWait::default();
+            service.with_reopen_wait(Box::new(move || {
+                let hz = installed().map_or(0, |gpu| gpu.tsc_hz);
+                wait.wait(watch.state(), host::rdtsc(), hz)
+            }))
+        }
+        None => service,
+    };
     // A driver that loses its device only with a GPU its kernel driver
     // reset, whose release would wait for that reset's end, keeps the lost
     // device unreleased, as an open whose first submission hung leaves it.
+    // Its reopened device serves once an empty submission on it signals
+    // within the bound the first open's check has, looked at without
+    // waiting in a call: one whose GPU hangs again fails the reopen.
     let service = if driver.keep_lost {
-        service.keep_lost_devices()
+        let service = service.keep_lost_devices();
+        match installed().map(|gpu| gpu.tsc_hz).filter(|&hz| hz != 0) {
+            Some(hz) => service.check_reopened(
+                (u128::from(hz) * u128::from(FIRST_SUBMISSION_NS) / 1_000_000_000) as u64,
+            ),
+            None => service,
+        }
     } else {
         service
     };
@@ -1363,6 +1402,11 @@ fn construct(constructed: &mut bool) {
     if !core::mem::replace(constructed, true) {
         // SAFETY: the one call, before any other of the C's.
         unsafe { stela_mesa::stela_constructors() };
+        // The drivers' pipeline cache UUID is every Stela build's; their
+        // archives' hash names this build in the guest's archive files.
+        stela_drivers::gpu::metal::device::pipelines::set_build_identity(
+            stela_mesa::COMPILER_SHA256.as_bytes(),
+        );
     }
 }
 
@@ -1381,9 +1425,12 @@ fn open_gpu(
         // Its kernel driver shows frames; `display` takes its outputs.
         return None;
     }
-    // Read before the GPU's first work, for the guest's `StelaHost`.
-    client::remember_memory(index as u32, bound.stack);
-    let link = match PcieLink::admitted(bound.link, integrated(index, bound)) {
+    // Read before the GPU's first work, for the guest's `StelaHost`, with
+    // what the driver says of the chip, for the summary below: once the GPU
+    // hung, a file's close may wait for the driver's reset.
+    let facts = client::remember_memory(index as u32, bound.stack);
+    let shares_memory = integrated(index, bound);
+    let link = match PcieLink::admitted(bound.link, shares_memory) {
         Ok(link) => link,
         Err(reason) => return refuse(reason),
     };
@@ -1426,7 +1473,7 @@ fn open_gpu(
     let mut opened = None;
     run(top, &mut || {
         construct(constructed);
-        opened = Some(service(&target, top));
+        opened = Some(service(&target, top, watch));
     });
     // A service that did not open leaves its stack, which is unmapped.
     let opened = opened?;
@@ -1457,12 +1504,20 @@ fn open_gpu(
                 core::mem::forget(service);
                 // The reset unmapped the display's buffers too.
                 super::display::abandon();
+                summarize(bound, &facts, shares_memory, None);
                 return None;
             }
             output::arguments(format_args!(
                 "GPU {}: Metal service open at DRM minor {index}\n",
                 bound.name
             ));
+            summarize(bound, &facts, shares_memory, Some(&*service));
+            if let Some(shortfall) = service.family_shortfall() {
+                output::arguments(format_args!(
+                    "GPU {}: {shortfall}; macOS runs on Apple GPUs of both families\n",
+                    bound.name
+                ));
+            }
             // Without a second stack, every compilation stays in its turn.
             service.set_wait_bound(gpu.tsc_hz / 1000 * WAIT_BOUND_MILLIS);
             service.set_look_budget(gpu.tsc_hz / 1_000_000 * LOOK_MICROS);
@@ -1499,8 +1554,63 @@ fn open_gpu(
             }
             Some(service)
         }
-        Err(error) => refuse(&format!("Metal could not open: {error:?}")),
+        Err(error) => {
+            let refused = refuse(&format!("Metal could not open: {error:?}"));
+            summarize(bound, &facts, shares_memory, None);
+            refused
+        }
     }
+}
+
+/// The one `GPU SUMMARY` line of `bound` as its Metal service opened, or
+/// did not: what a triager reads first of a GPU that fails on a PC nobody
+/// here can test. `facts` is what its kernel driver said of the chip
+/// ([`client::describe`]); the heaps are the Vulkan driver's, where its
+/// device opened.
+fn summarize(bound: &Bound, facts: &str, integrated: bool, service: Option<&Shared>) {
+    let (working_set, heaps) = match service.and_then(|service| service.memory_plan()) {
+        Some((working_set, heaps)) => {
+            let mut text = String::new();
+            for heap in heaps {
+                let kind = if heap.device_local { "local" } else { "host" };
+                text.push_str(&format!(" {}M/{kind}", heap.size >> 20));
+            }
+            (Some(working_set), text)
+        }
+        None => (None, String::new()),
+    };
+    let heap = crate::ALLOCATOR.usage();
+    // Only an integrated GPU works in a share: the probe of one speaks of
+    // an integrated GPU, and a discrete GPU's pages are held to the plan's
+    // bound alone, which is no share of its own.
+    let share = integrated
+        .then(stela_drivers::gpu::metal::device::share::probe)
+        .flatten()
+        .and_then(|probe| probe())
+        .map(|state| (state.held, state.limit));
+    let pages = match stela_linux::pages::held_and_limit() {
+        (held, limit) if !integrated && limit != 0 => {
+            Some((held as u64 * PAGE, limit as u64 * PAGE))
+        }
+        _ => None,
+    };
+    let summary = stela_boot_core::gpu_triage::Summary {
+        address: &bound.name,
+        vendor: bound.drm.vendor,
+        device: bound.drm.device,
+        revision: bound.drm.revision,
+        market: &bound.market,
+        driver: bound.stack.kernel.driver,
+        facts,
+        integrated,
+        working_set,
+        heaps: &heaps,
+        share,
+        pages,
+        heap_live: heap.live,
+        heap_total: heap.total,
+    };
+    output::arguments(format_args!("{summary}\n"));
 }
 
 /// `--profile`: every device times its command buffers' passes apart and
@@ -1627,25 +1737,67 @@ pub(in crate::engine) fn stop(close_gates: impl FnOnce() -> u64) {
 
 /// Unload the GPUs' firmware before a fatal stop ends the machine: the reset
 /// that follows takes down the link of a card whose GSP still runs, until a
-/// power cycle. The Linux environment that unloads it runs on the boot CPU,
-/// so a stop raised there leaves the firmware running and says so. Once.
+/// power cycle, and a card whose driver did not stop it (amdgpu's PSP ring,
+/// its video decoder) fails its next start. A stop raised inside Linux, on
+/// the processor that holds the host drivers' lock, cannot run Linux again
+/// and leaves the firmware running, and says so; any other stop unloads, on
+/// the boot CPU only where every bound GPU's driver unloads from a stop
+/// there (`Kernel::unloads_on_boot_cpu`). Once.
 pub(in crate::engine) fn stop_for_fatal() {
+    use client::StopUnload;
     static STOPPING: AtomicBool = AtomicBool::new(false);
-    if installed().is_none() || STOPPING.swap(true, Ordering::AcqRel) {
+    let Some(gpu) = installed() else {
+        return;
+    };
+    if STOPPING.swap(true, Ordering::AcqRel) {
         return;
     }
-    // A stop on a processor running Linux in the boot CPU's place holds
-    // the host drivers' lock the unload would wait for.
-    if host::processor() == BOOT_CPU.load(Ordering::Relaxed) || host::moved_here() {
+    // On the boot CPU, the stopped work's own state is all around the
+    // unload: a driver not shown to unload there keeps the firmware
+    // running, as every stop there left it.
+    if host::processor() == BOOT_CPU.load(Ordering::Relaxed)
+        && let Some(driver) = stela_drivers::gpu::stack::kept_from_boot_cpu_unload(
+            gpu.start.bound.iter().map(|bound| &bound.stack.kernel),
+        )
+    {
         output::arguments(format_args!(
-            "GPU firmware left running: the stop is on the CPU that unloads it\n"
+            "GPU firmware left running: the stop is on the CPU that unloads it, and {driver}'s \
+             unload is not run from a stop there\n"
         ));
-    } else if client::shutdown_for_fatal(STOP_UNLOAD_SECONDS) {
-        output::arguments(format_args!("GPU drivers stopped before the fatal stop\n"));
+        return;
+    }
+    use crate::engine::storage;
+    // Which of the three put the stop inside Linux, which cannot run again
+    // under it.
+    let inside = if storage::holds_host_drivers() {
+        Some("this processor holds the host drivers' lock")
+    } else if storage::host_drivers_held_here() {
+        Some("a fault stopped this processor inside the host drivers")
+    } else if host::moved_here() {
+        Some("this processor runs a process's Linux work in its place")
     } else {
+        None
+    };
+    if let Some(why) = inside {
         output::arguments(format_args!(
-            "GPU drivers still stopping after {STOP_UNLOAD_SECONDS} s for each GPU; the firmware may still run\n"
+            "GPU firmware left running: the stop is inside Linux, which unloads it ({why})\n"
         ));
+        return;
+    }
+    match client::shutdown_for_fatal(STOP_UNLOAD_SECONDS) {
+        StopUnload::Stopped => {
+            output::arguments(format_args!("GPU drivers stopped before the fatal stop\n"));
+        }
+        StopUnload::Stopping => output::arguments(format_args!(
+            "GPU drivers still stopping after {STOP_UNLOAD_SECONDS} s for each GPU; the firmware may still run\n"
+        )),
+        StopUnload::NotRun(Some(error)) => output::arguments(format_args!(
+            "GPU firmware left running: Linux could not run for the unload ({error:?})\n"
+        )),
+        StopUnload::NotRun(None) => output::arguments(format_args!(
+            "GPU firmware left running: another processor kept the host drivers' lock past \
+             the unload's deadline\n"
+        )),
     }
 }
 

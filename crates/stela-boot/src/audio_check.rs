@@ -153,6 +153,65 @@ fn bind_transport<R: stela_drivers::audio::hda::Registers, T: AudioTimer>(
         .map_err(|error| refuse!("transport converter bind: {error}", ?error))
 }
 
+/// Print every output pin and each output converter's candidate route, for
+/// the rear line-out and the front panel. Read-only: no pin, gain, power or
+/// stream is changed. The highest nibble of a pin's default configuration is
+/// its default device (0 line out, 1 speaker, 2 headphone, 4 SPDIF).
+fn report_routes(graph: &CodecGraph) {
+    let widgets: Vec<_> = graph
+        .groups
+        .iter()
+        .flat_map(|group| &group.widgets)
+        .collect();
+    let pins: Vec<_> = widgets
+        .iter()
+        .filter(|widget| {
+            widget.kind == WidgetKind::Pin && widget.pin_capabilities.unwrap_or(0) & (1 << 4) != 0
+        })
+        .collect();
+    let converters: Vec<_> = widgets
+        .iter()
+        .filter(|widget| {
+            widget.kind == WidgetKind::Output
+                && widget.channels() == FORMAT.channels
+                && widget.pcm.supports(FORMAT)
+        })
+        .collect();
+    output::arguments(format_args!(
+        "AUDIO HDA codec={} vendor={:08x} revision={:08x} pins={} converters={}\n",
+        graph.address,
+        graph.vendor_id,
+        graph.revision_id,
+        pins.len(),
+        converters.len()
+    ));
+    for pin in &pins {
+        let default = pin.pin_default.unwrap_or(0);
+        output::arguments(format_args!(
+            "AUDIO HDA pin={} caps={:#x} default={:#x} device={} association={} sequence={}\n",
+            pin.node,
+            pin.pin_capabilities.unwrap_or(0),
+            default,
+            (default >> 20) & 0xf,
+            (default >> 4) & 0xf,
+            default & 0xf
+        ));
+        for converter in &converters {
+            match graph.analog_route(Direction::Playback, pin.node, converter.node) {
+                Ok(route) => output::arguments(format_args!(
+                    "AUDIO HDA route pin={} converter={} nodes={:?}\n",
+                    pin.node,
+                    converter.node,
+                    route.nodes()
+                )),
+                Err(error) => output::arguments(format_args!(
+                    "AUDIO HDA route pin={} converter={} refused {error:?}\n",
+                    pin.node, converter.node
+                )),
+            }
+        }
+    }
+}
 /// # Safety
 /// The platform explicitly grants sole ownership of one powered conventional
 /// HDA controller, including firmware/AML/SMM exclusion. The handoff's ECAM and
@@ -260,6 +319,14 @@ pub unsafe fn run(
             ));
         }
         let graph = &graphs[0];
+        if mode == AudioCheck::Report {
+            report_routes(graph);
+            output::arguments(format_args!(
+                "AUDIO HDA report done
+"
+            ));
+            return Ok(());
+        }
         let playback_route = route(graph, Direction::Playback)?;
         let playback = controller
             .allocate_stream(Direction::Playback, FORMAT, PERIOD_BYTES, PERIODS, &mut dma)

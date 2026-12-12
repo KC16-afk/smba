@@ -60,13 +60,13 @@ impl Owner {
             Self::Standalone(owner) => Ok(owner.mapping()),
         }
     }
-    #[cfg(feature = "diagnostics")]
     unsafe fn retire_mapping(&mut self) -> Result<(), WorkError> {
         match self {
             // SAFETY: forwarded complete reader/IRQ/controller drain,
             // using the production registry's owner.
             Self::Native(owner) => unsafe { owner.retire_mapping() },
             // SAFETY: same drain, through the standalone root and registry.
+            #[cfg(feature = "diagnostics")]
             Self::Standalone(owner) => unsafe { owner.retire_mapping() },
         }
     }
@@ -83,11 +83,9 @@ pub(crate) struct Counter {
     owned: Owner,
     base: usize,
     geometry: Geometry,
-    #[cfg(feature = "diagnostics")]
     started: bool,
     closing: bool,
     retired: bool,
-    #[cfg(feature = "diagnostics")]
     original_config: u32,
 }
 impl Counter {
@@ -148,11 +146,9 @@ impl Counter {
             owned,
             base,
             geometry,
-            #[cfg(feature = "diagnostics")]
             started,
             closing: false,
             retired: false,
-            #[cfg(feature = "diagnostics")]
             original_config,
         };
         if started {
@@ -314,7 +310,6 @@ impl Counter {
     /// Every Clock/Runtime/cached pointer/IRQ-entry user has finally stopped and
     /// drained before this process call. The immutable identity remains live
     /// until acknowledged unmap, and no future source reader may start.
-    #[cfg(feature = "diagnostics")]
     pub(crate) unsafe fn retire(&mut self) -> Result<(), WorkError> {
         if self.retired {
             return Err(WorkError::Closed);

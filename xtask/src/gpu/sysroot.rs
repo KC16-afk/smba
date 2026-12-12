@@ -75,7 +75,7 @@ impl Sysroot {
         };
         let units: Vec<_> = LIBC
             .into_iter()
-            .chain(["tests/host"])
+            .chain(["tests/host", "tests/string"])
             .map(|name| c_unit(libc.join(format!("{name}.c")), name))
             .chain(REGEX.map(|name| c_unit(llvm.join(format!("llvm/lib/Support/{name}.c")), name)))
             .collect();
@@ -183,12 +183,10 @@ fn archive(toolchain: &Toolchain, archive: &Path, units: &[Unit]) -> Result<()> 
     if current.is_some() && units.iter().all(|unit| built(&unit.output) < current) {
         return Ok(());
     }
-    if archive.is_file() {
-        fs::remove_file(archive)?;
-    }
     super::support::archive(
         &toolchain.archiver,
         archive,
         units.iter().map(|unit| &unit.output),
-    )
+    )?;
+    Ok(())
 }

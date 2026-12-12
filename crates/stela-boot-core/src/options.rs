@@ -46,6 +46,8 @@ pub const SCANOUT_MIRROR: &str = "--scanout-mirror";
 pub const WIFI: &str = "--wifi";
 pub const WIFI_KEY: &str = "--wifi-key";
 pub const WIFI_COUNTRY: &str = "--wifi-country";
+pub const WIFI_CHECK_CHANNEL: &str = "--wifi-check-channel";
+pub const WIFI_CHECK_SER: &str = "--wifi-check-ser";
 pub const USB4_APPROVE: &str = "--usb4-approve";
 /// The ESP file `--wifi` reads its key from without `--wifi-key`.
 pub const DEFAULT_WIFI_KEY: &str = "\\EFI\\stela\\wifi.key";
@@ -64,14 +66,17 @@ pub enum AudioCheck {
     Duplex,
     TransportPlayback,
     TransportDuplex,
+    /// Enumerate the codec's output pins and converter routes, then retire.
+    Report,
 }
 
 impl AudioCheck {
-    const NAMES: [(&'static str, Self); 4] = [
+    const NAMES: [(&'static str, Self); 5] = [
         ("playback", Self::Playback),
         ("duplex", Self::Duplex),
         ("transport-playback", Self::TransportPlayback),
         ("transport-duplex", Self::TransportDuplex),
+        ("report", Self::Report),
     ];
 
     pub fn parse(value: &str) -> Result<Self, Error> {
@@ -274,6 +279,10 @@ pub struct System {
     /// Cable the native USB keyboard and pointer to the last USB-C
     /// controller and feed it the host's virtio-input devices (`--input`).
     pub input: bool,
+    /// Give the guest this computer's Bluetooth controller instead of the
+    /// modeled Apple module with no radio (`--bluetooth-host`,
+    /// experimental: the guest may fail to bring it up).
+    pub bluetooth_host: bool,
     /// Explicit native executors and guest PEs (`--native-cores N`), one per
     /// logical processor; SMT siblings count after every physical core.
     pub native_cores: Option<usize>,
@@ -303,10 +312,34 @@ pub struct System {
     /// POST once to this `http://` URL at start and report the reply
     /// (`--network-check URL`).
     pub network_check: Option<String>,
+    /// Start the PC's GPUs as a macOS boot does, report what each driver
+    /// bound and whether a Metal device opened, and stop before the guest's
+    /// storage is opened or any guest instruction runs (`--gpu-check`).
+    pub gpu_check: bool,
+    /// Restart the PC by itself a few seconds after the boot stops, passed
+    /// or failed, once the stop has stored its log, so a diagnostics run
+    /// returns to the PC's own boot order unattended (`--restart-at-stop`).
+    pub restart_at_stop: bool,
+    /// Start the PC's devices with the `--wifi` network, report how far
+    /// each RTL8852BE came (`wifi_check`), and stop before the guest's
+    /// storage is opened, restarting the PC as `--restart-at-stop` does
+    /// (`--wifi-check`).
+    pub wifi_check: bool,
+    /// The channel the Wi-Fi check listens on, channel 36 at 80 MHz without
+    /// it (`--wifi-check-channel PRIMARY[/WIDTH]`).
+    pub wifi_check_channel: Option<WifiCheckChannel>,
+    /// After the Wi-Fi check's lease, crash the RTL8852BE's firmware and
+    /// check that the chip comes up cold, rejoins and gets a new lease
+    /// (`--wifi-check-ser`).
+    pub wifi_check_ser: bool,
     /// Check exclusively owned conventional HDA after ExitBootServices.
     pub audio_check: Option<AudioCheck>,
     /// Explicit whole-controller handoff for the audio check's physical clock.
     pub audio_own_hpet: bool,
+    /// Report the board codec's output pins and routes at boot, then retire
+    /// the controller, so continuous analog playback can be planned
+    /// (--audio-hda; needs --audio-own-hpet, changes no audio state).
+    pub audio_hda: bool,
     /// Exclusive handoff of the original IOAPICs through shutdown.
     pub native_pci_own_ioapic: bool,
     /// Whole host disks, by serial, that the guest sees as USB mass
@@ -394,6 +427,7 @@ impl Default for System {
             survey: false,
             idle_skip: false,
             input: false,
+            bluetooth_host: false,
             native_cores: None,
             guest_pes: None,
             display_size: None,
@@ -405,8 +439,14 @@ impl Default for System {
             profile: false,
             ecid: None,
             network_check: None,
+            gpu_check: false,
+            restart_at_stop: false,
+            wifi_check: false,
+            wifi_check_channel: None,
+            wifi_check_ser: false,
             audio_check: None,
             audio_own_hpet: false,
+            audio_hda: false,
             native_pci_own_ioapic: false,
             usb_storage: Vec::new(),
             usb4_approved: Vec::new(),
@@ -471,6 +511,51 @@ impl StaticIpv4 {
 impl fmt::Display for StaticIpv4 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}", self.address, self.prefix)
+    }
+}
+
+/// A `--wifi-check-channel` word: a primary 20 MHz channel and a width of
+/// 20, 40 or 80 MHz, as `36/80` or `6` (20 MHz), that an RTL8852B tunes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WifiCheckChannel {
+    pub primary: u8,
+    /// In MHz.
+    pub width: u8,
+}
+
+impl WifiCheckChannel {
+    /// `PRIMARY[/WIDTH]`, a channel [`Self::channel`] gives.
+    pub fn parse(word: &str) -> Option<Self> {
+        let (primary, width) = match word.split_once('/') {
+            Some((primary, width)) => (primary, width.parse().ok()?),
+            None => (word, 20),
+        };
+        let parsed = Self {
+            primary: primary.parse().ok()?,
+            width,
+        };
+        parsed.channel().map(|_| parsed)
+    }
+
+    /// The channel the driver tunes: at 5 GHz the 802.11 plan's 40 or 80 MHz
+    /// block that holds the primary, at 2.4 GHz HT40+ where it fits.
+    pub fn channel(
+        self,
+    ) -> Option<stela_drivers::net::wifi::realtek::ax::rtw8852b::channel::Channel> {
+        use stela_drivers::net::wifi::realtek::ax::rtw8852b::channel::{Channel, Width};
+        let width = match self.width {
+            20 => Width::Mhz20,
+            40 => Width::Mhz40,
+            80 => Width::Mhz80,
+            _ => return None,
+        };
+        Channel::for_primary(self.primary, width).ok()
+    }
+}
+
+impl fmt::Display for WifiCheckChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.primary, self.width)
     }
 }
 
@@ -683,6 +768,9 @@ impl System {
             (self.audio_check.is_some(), "--audio-check"),
             (self.audio_own_hpet, "--audio-own-hpet"),
             (self.network_check.is_some(), "--network-check"),
+            (self.gpu_check, "--gpu-check"),
+            (self.restart_at_stop, "--restart-at-stop"),
+            (self.wifi_check, "--wifi-check"),
         ]
         .into_iter()
         .find_map(|(enabled, flag)| enabled.then_some(flag))
@@ -841,6 +929,7 @@ impl fmt::Display for System {
         line.value(IPV4_GATEWAY, self.ipv4_gateway)?;
         line.value(DNS, (!self.dns.is_empty()).then(|| Servers(&self.dns)))?;
         line.flag("--input", self.input)?;
+        line.flag("--bluetooth-host", self.bluetooth_host)?;
         line.flag("--idle-skip", self.idle_skip)?;
         line.flag("--survey", self.survey)?;
         line.flag("--sep-observe", self.sep_observe)?;
@@ -862,8 +951,14 @@ impl fmt::Display for System {
         line.flag("--monitor-trace", self.monitor_trace)?;
         line.flag("--display-trace", self.display_trace)?;
         line.value("--network-check", self.network_check.as_deref())?;
+        line.flag("--gpu-check", self.gpu_check)?;
+        line.flag("--restart-at-stop", self.restart_at_stop)?;
+        line.flag("--wifi-check", self.wifi_check)?;
+        line.value(WIFI_CHECK_CHANNEL, self.wifi_check_channel)?;
+        line.flag(WIFI_CHECK_SER, self.wifi_check_ser)?;
         line.value("--audio-check", self.audio_check.map(AudioCheck::name))?;
         line.flag("--audio-own-hpet", self.audio_own_hpet)?;
+        line.flag("--audio-hda", self.audio_hda)?;
         line.flag("--native-pci-own-ioapic", self.native_pci_own_ioapic)?;
         if self.dram_explicit {
             line.value("--dram-base", Some(Hex(self.dram_base)))?;

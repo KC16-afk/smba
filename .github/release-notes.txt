@@ -24,6 +24,15 @@ xattr -d com.apple.quarantine stela
 
 Then boot the PC from the stick.
 
+## What this build has
+
+- Windows `stela.exe` only; the stick still installs macOS on a PC.
+- **USB audio**: macOS gets a "Stela USB Audio" output, played on a USB speaker, USB headset or USB sound card plugged in before boot (48 kHz, output only).
+- **Sleep** turns the display off and parks the guest; the PC stays on, and the power button, a key or the pointer wakes it.
+- **`--bluetooth-host`** in `stela.cfg` lends the PC's Bluetooth controller to the guest (experimental).
+- **Ethernet** needs no setup: macOS gets a USB Ethernet adapter over the host's wired NIC.
+- Not yet: motherboard analog (ALC899) audio, HDMI/DisplayPort audio, microphones, Bluetooth headsets, Wi-Fi as a Wi-Fi interface, dual displays.
+
 ## Changes
 
 ## Boot log

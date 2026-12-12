@@ -798,6 +798,25 @@ pub const REALTEK_WIFI: &[Recipe] = &[
     ),
 ];
 
+/// btrtl's RTL8852BU files, under the rtlwifi licence WHENCE names for
+/// `rtl_bt/`. linux-firmware keeps `rtl_bt/rtl8852bu_config.bin` as a link
+/// to `rtl_bt/rtl8761bu_config.bin`, so the link's target is pinned and
+/// served under the name btrtl asks for ([`select_realtek_bluetooth`]).
+pub const REALTEK_BLUETOOTH: &[Recipe] = &[
+    wifi(
+        "rtl_bt/rtl8852bu_fw.bin",
+        129733,
+        "c2b0d34a4ff8a8ea136993f0dc4ba657522d84231b4094c2a53cda39afc91c57",
+        &REALTEK_WIFI_LICENSE,
+    ),
+    wifi(
+        "rtl_bt/rtl8761bu_config.bin",
+        6,
+        "6c28a3f07c6a30ed208c4b64862a23f02b7d93543ea980edd24df16bab45095f",
+        &REALTEK_WIFI_LICENSE,
+    ),
+];
+
 const REGULATORY_LICENSE: Artifact = Artifact {
     source: WIRELESS_REGDB,
     revision: WIRELESS_REGDB_REVISION,
@@ -1102,344 +1121,11 @@ pub const GSP: &[Recipe] = &[
     ),
 ];
 
-const AMDGPU_LICENSE: Artifact = Artifact {
-    source: LINUX_FIRMWARE,
-    revision: GSP_REVISION,
-    member: "LICENSES/LICENSE.amdgpu",
-    length: 2938,
-    sha256: "572872598565dc3513470de971a32bf9db301f47afeef3636345eadae33b2eee",
+mod amdgpu;
+pub use amdgpu::{
+    AMDGPU, AmdGpu, DiscoveredIp, UNPUBLISHED as AMDGPU_UNPUBLISHED, amd_gpu_family,
+    discovered_lacks, discovered_may_load, require_amdgpu, require_amdgpu_discovered,
 };
-
-/// A file of linux-firmware's `amdgpu` directory, under its notice, at the
-/// revision the GSP-RM files are pinned at.
-const fn amdgpu(member: &'static str, length: usize, sha256: &'static str) -> Recipe {
-    Recipe {
-        image: Artifact {
-            source: LINUX_FIRMWARE,
-            revision: GSP_REVISION,
-            member,
-            length,
-            sha256,
-        },
-        license: &AMDGPU_LICENSE,
-        consumer: Consumer::Amdgpu,
-    }
-}
-
-/// What amdgpu loads on the GPUs with pinned files, named as the driver
-/// names them: the graphics core's microcode (`gfx_v10_0.c`), the security
-/// processor's table of contents and trusted applications (`psp_v13_0.c`),
-/// the DMA engine's (`sdma_v5_2.c`), the display microcontroller's
-/// (`amdgpu_dm.c`) and the video decoder's (`amdgpu_vcn.c`).
-pub const AMDGPU: &[Recipe] = &[
-    amdgpu(
-        "amdgpu/gc_10_3_6_ce.bin",
-        263296,
-        "ed5fe8488d16ecc0923ff34afe8aa67177d5e1f3242e1de48ef1643b263ba33b",
-    ),
-    amdgpu(
-        "amdgpu/gc_10_3_6_pfp.bin",
-        263424,
-        "042f5d2d223aac6a62b500a47d0d0bf33984200110da0ffca4fe5df9a96571c0",
-    ),
-    amdgpu(
-        "amdgpu/gc_10_3_6_me.bin",
-        263424,
-        "776d2299bc4f3abffd4a7999f5a21a4e38aced8b6b4c199a83610dbabf08176d",
-    ),
-    amdgpu(
-        "amdgpu/gc_10_3_6_mec.bin",
-        268592,
-        "7003c4a77537e9edaf67064104cd9371fac38a84f71f948349140b28d3c210e8",
-    ),
-    // The same bytes as `mec`, under the second name the driver asks for.
-    amdgpu(
-        "amdgpu/gc_10_3_6_mec2.bin",
-        268592,
-        "7003c4a77537e9edaf67064104cd9371fac38a84f71f948349140b28d3c210e8",
-    ),
-    amdgpu(
-        "amdgpu/gc_10_3_6_rlc.bin",
-        177104,
-        "acfbac75c0dcfbfe40e222640ef17eb3dc8d206d30bc3863f275f2dd1cb132a5",
-    ),
-    amdgpu(
-        "amdgpu/psp_13_0_5_toc.bin",
-        1792,
-        "2dfcc2b4d6b7f072a471da3852164560ae709bb563626997c41ef1ef17588bbe",
-    ),
-    amdgpu(
-        "amdgpu/psp_13_0_5_ta.bin",
-        246784,
-        "0b7fc5a0bea6e3559df9791a57ae5a648ec6246679f8f8a6bc27defb2aa7a75e",
-    ),
-    amdgpu(
-        "amdgpu/sdma_5_2_6.bin",
-        34048,
-        "3a163db00eb7e4752be8adbd61cf7dd8f08d924e59a6f798ced7dfcd89f340ed",
-    ),
-    amdgpu(
-        "amdgpu/dcn_3_1_5_dmcub.bin",
-        239648,
-        "035015964e5a33514201b50f43cc0643550cbee811be20da9f5e31ef6f405d76",
-    ),
-    amdgpu(
-        "amdgpu/vcn_3_1_2.bin",
-        575056,
-        "31176d1a359aad08d462895eb02184b5d36c8d7570afc380ec889a9c7ffe8cb4",
-    ),
-    // Navi 48: GC 12.0.1, PSP and SMU 14.0.3, SDMA 7.0.1 and VCN 5.0.0, the
-    // same bytes as at linux-firmware 20261019. MES runs one image for both its pipes
-    // (`amdgpu_uni_mes`, on by default) and the PSP loads the rest, so GC's
-    // table of contents for RLC's backdoor load is not asked for.
-    amdgpu(
-        "amdgpu/gc_12_0_1_imu.bin",
-        132352,
-        "b3b301fb636efc77b63ce4d2ced0f90c851d03c19681852faa45598e6f5773fd",
-    ),
-    amdgpu(
-        "amdgpu/gc_12_0_1_me.bin",
-        267600,
-        "fd5eb0f205a3bb7ec41f42e83a54bdc69151706b02bbee073fa775b8270e4bec",
-    ),
-    amdgpu(
-        "amdgpu/gc_12_0_1_mec.bin",
-        259584,
-        "83fe5e7bffe639ec9771219cde5c9809689168f769b147c86dfd5a1ca991c1a2",
-    ),
-    amdgpu(
-        "amdgpu/gc_12_0_1_pfp.bin",
-        159616,
-        "490bcd26a62e389b3f58acf5c087d324d2324b3188797ff6a36b7a6cdf1ca9ff",
-    ),
-    amdgpu(
-        "amdgpu/gc_12_0_1_rlc.bin",
-        150848,
-        "6ba4459532246a5c415d3cb33c9b1248294e48f67b827e2accb292a8d1a5c0ec",
-    ),
-    amdgpu(
-        "amdgpu/gc_12_0_1_uni_mes.bin",
-        299408,
-        "309d60ad4a0210f8a68e27cae88beddb22b5ae900d70848b1e8ca0eac9d1decd",
-    ),
-    amdgpu(
-        "amdgpu/psp_14_0_3_sos.bin",
-        435632,
-        "28469a0857c813c54a0492423cdf0b0caf757428400036377e19c47e5af62478",
-    ),
-    amdgpu(
-        "amdgpu/psp_14_0_3_ta.bin",
-        291372,
-        "fff8b0b56f21bf1d34c8d1fcf6cc903c2dbb5ef88eb06157c9f08baf95124883",
-    ),
-    amdgpu(
-        "amdgpu/sdma_7_0_1.bin",
-        47104,
-        "73c29e1c1714ebc95d2221ba56e187910902891593010653bf9518937e414a59",
-    ),
-    amdgpu(
-        "amdgpu/smu_14_0_3.bin",
-        333236,
-        "7624724231b0986b59f59705e7c854c482193f6b3b591ebdda58cb62af81c010",
-    ),
-    amdgpu(
-        "amdgpu/vcn_5_0_0.bin",
-        440400,
-        "9a0ab35bf157c835cbbc4a207ba819ea0111e2a65fe7f8c20910ffff3122f903",
-    ),
-    // DCN 4.0.1's DMCUB, which the display core asks for (`amdgpu_dm.c`).
-    amdgpu(
-        "amdgpu/dcn_4_0_1_dmcub.bin",
-        368288,
-        "74b567655ac89bfe03389b660e973dc3c067aebd464c6389a071662cfbe6237f",
-    ),
-    // Navi 21 (Sienna Cichlid): amdgpu names these files after the chip,
-    // not its IP versions. MEC2 is byte for byte MEC.
-    amdgpu(
-        "amdgpu/sienna_cichlid_ce.bin",
-        263296,
-        "156769265ed26c8cb14902a13e14871732245daeffb793bdf394c1bd3de76f00",
-    ),
-    amdgpu(
-        "amdgpu/sienna_cichlid_me.bin",
-        263424,
-        "fbdf0e27e1c232e5b0a69f52efd5692a1803ec2a0d77201ea678dc8bc6407116",
-    ),
-    amdgpu(
-        "amdgpu/sienna_cichlid_mec.bin",
-        268160,
-        "ce7442ce45828e5726bb7b05d1fba7f228dd184f5c0a9daf6647a025540d7d39",
-    ),
-    amdgpu(
-        "amdgpu/sienna_cichlid_mec2.bin",
-        268160,
-        "ce7442ce45828e5726bb7b05d1fba7f228dd184f5c0a9daf6647a025540d7d39",
-    ),
-    amdgpu(
-        "amdgpu/sienna_cichlid_pfp.bin",
-        263424,
-        "fa904ab1609ab090d90edc0d11132fc9821a05800466b04a193c62d5a5c2d5ae",
-    ),
-    amdgpu(
-        "amdgpu/sienna_cichlid_rlc.bin",
-        132960,
-        "19d19bce396b6dc725acb87cdf419e6151a1b2961ff43d6e026e17ecf20c83d0",
-    ),
-    amdgpu(
-        "amdgpu/sienna_cichlid_sdma.bin",
-        34048,
-        "1aad9d95e1205d4a0c8da01670aa9fc6f77010ac04a321d8c644f581ada6c7ce",
-    ),
-    amdgpu(
-        "amdgpu/sienna_cichlid_smc.bin",
-        247396,
-        "0eb99764288f764fd853d6973693ffa52419cc7ba62074aee85df4a3e8d0286d",
-    ),
-    amdgpu(
-        "amdgpu/sienna_cichlid_sos.bin",
-        227456,
-        "67706b9e1545bf68850bf9cea97660af5972574ecb0ca30041174efbb59fac37",
-    ),
-    amdgpu(
-        "amdgpu/sienna_cichlid_ta.bin",
-        386816,
-        "dc28d6a9abc3e3a1e9e8c4f787fc179a3e02bd1d5d6a72f178f88b1ad5e61569",
-    ),
-    amdgpu(
-        "amdgpu/sienna_cichlid_vcn.bin",
-        582800,
-        "2f3cbd54cc9fad35665c06079f61e175dae3dca34d971bfeb73e4ab3efd7bf65",
-    ),
-    // DCN 3.0's DMCUB, which the display core asks for (`amdgpu_dm.c`).
-    amdgpu(
-        "amdgpu/sienna_cichlid_dmcub.bin",
-        114164,
-        "286458c7911172734dd514631dcfba9690c2242f24f9be72afd6b56c0341974a",
-    ),
-];
-
-/// A GPU family's name, PCI device IDs and files.
-type AmdgpuFamily = (&'static str, &'static [u16], &'static [&'static str]);
-
-/// The AMD GPUs that have pinned files. amdgpu names its files after the
-/// versions of the IP blocks the device's own discovery table reports, which
-/// only the device can say; the pairing of a PCI device ID with them here is
-/// what the driver's version tables give these GPUs (for Raphael: graphics
-/// core 10.3.6, security processor 13.0.5, DMA engine 5.2.6, display 3.1.5,
-/// video 3.1.2). The driver asks for the video decoder's file in the same
-/// start as the rest and fails without it, so it is required too.
-const AMDGPU_FAMILIES: &[AmdgpuFamily] = &[
-    (
-        "Ryzen 7000 or 9000 desktop graphics (Raphael, Granite Ridge)",
-        &[0x164e, 0x13c0],
-        &[
-            "amdgpu/gc_10_3_6_ce.bin",
-            "amdgpu/gc_10_3_6_pfp.bin",
-            "amdgpu/gc_10_3_6_me.bin",
-            "amdgpu/gc_10_3_6_mec.bin",
-            "amdgpu/gc_10_3_6_mec2.bin",
-            "amdgpu/gc_10_3_6_rlc.bin",
-            "amdgpu/psp_13_0_5_toc.bin",
-            "amdgpu/psp_13_0_5_ta.bin",
-            "amdgpu/sdma_5_2_6.bin",
-            "amdgpu/dcn_3_1_5_dmcub.bin",
-            "amdgpu/vcn_3_1_2.bin",
-        ],
-    ),
-    (
-        "Radeon RX 9070 or 9070 XT (Navi 48)",
-        // 1002:7550, the board checked on hardware. 1002:7551 rev C8 boards
-        // would also need the kicker images.
-        &[0x7550],
-        &[
-            "amdgpu/gc_12_0_1_imu.bin",
-            "amdgpu/gc_12_0_1_me.bin",
-            "amdgpu/gc_12_0_1_mec.bin",
-            "amdgpu/gc_12_0_1_pfp.bin",
-            "amdgpu/gc_12_0_1_rlc.bin",
-            "amdgpu/gc_12_0_1_uni_mes.bin",
-            "amdgpu/psp_14_0_3_sos.bin",
-            "amdgpu/psp_14_0_3_ta.bin",
-            "amdgpu/sdma_7_0_1.bin",
-            "amdgpu/smu_14_0_3.bin",
-            "amdgpu/vcn_5_0_0.bin",
-            "amdgpu/dcn_4_0_1_dmcub.bin",
-        ],
-    ),
-    (
-        "Radeon RX 6800, 6800 XT, 6900 XT or 6950 XT (Navi 21)",
-        // amdgpu's ID table lists these under CHIP_SIENNA_CICHLID; 1002:73bf is
-        // the RX 6800 XT checked on hardware.
-        &[
-            0x73a0, 0x73a1, 0x73a2, 0x73a3, 0x73a4, 0x73a5, 0x73a6, 0x73a7, 0x73a8, 0x73a9, 0x73aa,
-            0x73ab, 0x73ac, 0x73ad, 0x73ae, 0x73af, 0x73bf,
-        ],
-        &[
-            "amdgpu/sienna_cichlid_ce.bin",
-            "amdgpu/sienna_cichlid_me.bin",
-            "amdgpu/sienna_cichlid_mec.bin",
-            "amdgpu/sienna_cichlid_mec2.bin",
-            "amdgpu/sienna_cichlid_pfp.bin",
-            "amdgpu/sienna_cichlid_rlc.bin",
-            "amdgpu/sienna_cichlid_sdma.bin",
-            "amdgpu/sienna_cichlid_smc.bin",
-            "amdgpu/sienna_cichlid_sos.bin",
-            "amdgpu/sienna_cichlid_ta.bin",
-            "amdgpu/sienna_cichlid_vcn.bin",
-            "amdgpu/sienna_cichlid_dmcub.bin",
-        ],
-    ),
-];
-
-/// The binding amdgpu's files take: Linux's names, as for nouveau's.
-const AMDGPU_TARGET: Target<'static> = Target {
-    driver: "amdgpu",
-    hardware: "amd",
-    revision: "linux-firmware",
-    board: None,
-};
-
-/// amdgpu's request for a file, by the name the driver gives it.
-fn select_amdgpu(request: &Request) -> Option<&'static Recipe> {
-    if request.target.hardware != AMDGPU_TARGET.hardware
-        || request.target.revision != AMDGPU_TARGET.revision
-    {
-        return None;
-    }
-    AMDGPU
-        .iter()
-        .find(|recipe| recipe.image.member == request.name)
-}
-
-/// The family of an AMD GPU with PCI device ID `device`, as people know it,
-/// when its files are pinned.
-pub fn amd_gpu_family(device: u16) -> Option<&'static str> {
-    AMDGPU_FAMILIES
-        .iter()
-        .find(|(_, devices, _)| devices.contains(&device))
-        .map(|(name, ..)| *name)
-}
-
-/// Requires the files amdgpu asks for on the AMD GPU with PCI device ID
-/// `device`.
-pub fn require_amdgpu(inventory: &mut Inventory, device: u16) -> Result<(), Error> {
-    let (_, _, files) = AMDGPU_FAMILIES
-        .iter()
-        .find(|(_, devices, _)| devices.contains(&device))
-        .ok_or_else(|| {
-            Error(format!(
-                "{device:04x} is no GPU amdgpu has pinned files for"
-            ))
-        })?;
-    for name in *files {
-        inventory.observe(Requirement {
-            name,
-            target: AMDGPU_TARGET,
-            minimum_bytes: 1,
-        })?;
-    }
-    Ok(())
-}
 
 /// The Intel GPU files and their notices: linux-firmware 20261019, whose
 /// GuC releases are at or above what the pinned xe asks of each platform.
@@ -2018,8 +1704,8 @@ pub fn require_gsp(inventory: &mut Inventory, chip: &str) -> Result<(), Error> {
 /// its driver takes when the USB has none for the observed adapter:
 /// - a MediaTek chip's two images under the chip's binding
 ///   (`stela_drivers::net::wifi::mediatek::identity::Chip::target`);
-/// - an RTL8822C's image under the chip's binding
-///   (`stela_drivers::net::wifi::realtek::identity::Profile::chip_target`);
+/// - an RTL8822C's image, or an RTL8852B's rtw89 container, under the chip's
+///   binding (`stela_drivers::net::wifi::realtek::identity::Profile::chip_target`);
 /// - every image and PNVM an Intel device can select by its MAC, radio and
 ///   steps, which only a boot reads, under the device's binding
 ///   (`stela_drivers::net::wifi::intel::identity::device_images`, which this
@@ -2055,6 +1741,12 @@ pub fn require_wifi(inventory: &mut Inventory, vendor: u16, device: u16) -> Resu
         ),
         // `rtw_8822ce_id_table`.
         (0x10ec, 0xc822 | 0xc82f) => ("realtek-wifi", "pci:10ec:c822", &["rtw88/rtw8822c_fw.bin"]),
+        // `rtw89_8852be_id_table`; rtw89 picks the suit inside the container.
+        (0x10ec, 0xb852 | 0xb85b) => (
+            "realtek-wifi",
+            "pci:10ec:b852",
+            &["rtw89/rtw8852b_fw-2.bin"],
+        ),
         (0x8086, _) if !intel_wifi_images(device).is_empty() => {
             intel = format!("pci:8086:{device:04x}");
             ("wifi-intel", &intel, intel_wifi_images(device))
@@ -2195,19 +1887,53 @@ fn select_mediatek_bluetooth(request: &Request) -> Option<&'static Recipe> {
         .flatten()
 }
 
+/// The Realtek USB Bluetooth driver's request for an RTL8852BU's EPATCH v2
+/// image or its configuration (`realtek::identity::Identity`), bound to the
+/// observed stock ROM's LMP subversion 0x8852. The configuration is the
+/// file `rtl_bt/rtl8852bu_config.bin` links to.
+fn select_realtek_bluetooth(request: &Request) -> Option<&'static Recipe> {
+    let usb: Vec<_> = request.target.hardware.split(':').collect();
+    if usb.len() != 4 || usb[0] != "usb" || !usb[1..].iter().all(|f| hex_field(f, 4)) {
+        return None;
+    }
+    let mut fields = request
+        .target
+        .revision
+        .strip_prefix("epatch-v2:")?
+        .split(':');
+    fields.next()?.strip_prefix("hci-")?;
+    let (_, subversion) = fields.next()?.strip_prefix("lmp-")?.split_once('-')?;
+    if subversion != "8852" {
+        return None;
+    }
+    let member = match request.name.as_str() {
+        "rtl_bt/rtl8852bu_fw.bin" => "rtl_bt/rtl8852bu_fw.bin",
+        "rtl_bt/rtl8852bu_config.bin" => "rtl_bt/rtl8761bu_config.bin",
+        _ => return None,
+    };
+    REALTEK_BLUETOOTH
+        .iter()
+        .find(|recipe| recipe.image.member == member)
+}
+
 /// Bind each original PCI/SYS_CFG1 request to its own chip's pinned image.
 /// Provisioning preserves observations; it grants no native radio admission.
 fn select_realtek_wifi(request: &Request) -> Option<&'static Recipe> {
-    // The RTL8822C chip's binding, which setup writes from PCI IDs alone
-    // (`identity::Profile::chip_target`).
-    if request.target.hardware == "pci:10ec:c822" && request.target.revision == "linux-firmware" {
-        return REALTEK_WIFI.iter().find(|recipe| {
-            recipe.image.member == request.name
-                && matches!(
-                    request.name.as_str(),
-                    "rtw88/rtw8822c_fw.bin" | "rtw88/rtw8822c_wow_fw.bin"
-                )
-        });
+    // The RTL8822C's and RTL8852B's chip bindings, which setup writes from
+    // PCI IDs alone (`identity::Profile::chip_target`). Each holds its own
+    // chip's files alone; no observed binding has this revision.
+    if request.target.revision == "linux-firmware" {
+        let chip_matches = match request.target.hardware.as_str() {
+            "pci:10ec:c822" => matches!(
+                request.name.as_str(),
+                "rtw88/rtw8822c_fw.bin" | "rtw88/rtw8822c_wow_fw.bin"
+            ),
+            "pci:10ec:b852" => request.name == "rtw89/rtw8852b_fw-2.bin",
+            _ => false,
+        };
+        return REALTEK_WIFI
+            .iter()
+            .find(|recipe| chip_matches && recipe.image.member == request.name);
     }
     let pci: Vec<_> = request.target.hardware.split(':').collect();
     if pci.len() != 8
@@ -2374,10 +2100,11 @@ pub fn recipe(request: &Request) -> Option<&'static Recipe> {
         "wifi-intel" => select_intel_wifi(request),
         "wifi-mt792x" => select_mediatek_wifi(request),
         "mediatek-bluetooth-usb-mt79xx-v1" => select_mediatek_bluetooth(request),
+        "realtek-bluetooth-usb-epatch-v2" => select_realtek_bluetooth(request),
         "realtek-wifi" => select_realtek_wifi(request),
         "nouveau" => select_gsp(request),
         "xe" => select_xe(request),
-        "amdgpu" => select_amdgpu(request),
+        "amdgpu" => amdgpu::select(request),
         _ => None,
     }
 }
@@ -2636,108 +2363,6 @@ mod tests {
             );
         }
         assert!(REALTEK_USB_LICENSE.verify(b"changed license").is_err());
-    }
-
-    fn amdgpu_member(name: &str, hardware: &str) -> Option<&'static Recipe> {
-        let request = serde_json::json!({"schema":1,"complete":true,"requirements":[{
-            "name":name,"target":{"driver":"amdgpu","hardware":hardware,
-            "revision":"linux-firmware","board":null},"minimum_bytes":1}]});
-        let inventory = Inventory::parse(&serde_json::to_vec(&request).unwrap()).unwrap();
-        Plan::select(&inventory)
-            .ok()
-            .map(|plan| plan.selections[0].recipe)
-    }
-
-    #[test]
-    fn an_amd_gpu_requires_the_files_amdgpu_names_for_its_ip_blocks() {
-        // Raphael and Granite Ridge integrated graphics load the same files.
-        for device in [0x164e, 0x13c0] {
-            let mut inventory = Inventory::default();
-            require_amdgpu(&mut inventory, device).unwrap();
-            let names = inventory
-                .requests()
-                .iter()
-                .map(|request| request.name.clone())
-                .collect::<Vec<_>>();
-            assert_eq!(names.len(), 11);
-            assert_eq!(names[0], "amdgpu/gc_10_3_6_ce.bin");
-            assert!(names.contains(&"amdgpu/psp_13_0_5_toc.bin".into()));
-            assert!(names.contains(&"amdgpu/dcn_3_1_5_dmcub.bin".into()));
-            assert!(names.contains(&"amdgpu/vcn_3_1_2.bin".into()));
-            assert!(amd_gpu_family(device).unwrap().contains("Granite Ridge"));
-        }
-        // A discrete GPU (Navi 10) has no pinned files yet.
-        assert_eq!(amd_gpu_family(0x731f), None);
-        assert!(require_amdgpu(&mut Inventory::default(), 0x731f).is_err());
-    }
-
-    #[test]
-    fn navi48_requires_every_file_amdgpu_asks_for_and_nothing_else() {
-        assert_eq!(
-            amd_gpu_family(0x7550),
-            Some("Radeon RX 9070 or 9070 XT (Navi 48)")
-        );
-        assert_eq!(amd_gpu_family(0x7590), None);
-        let mut inventory = Inventory::default();
-        require_amdgpu(&mut inventory, 0x7550).unwrap();
-        let plan = Plan::select(&inventory).unwrap();
-        assert_eq!(plan.selections().len(), 12);
-        for selection in plan.selections() {
-            assert_eq!(selection.request.name, selection.recipe.image.member);
-            assert!(
-                selection.request.name.contains("_12_0_1")
-                    || selection.request.name.contains("_14_0_3")
-                    || selection.request.name.contains("_7_0_1")
-                    || selection.request.name.contains("_5_0_0")
-                    || selection.request.name.contains("_4_0_1")
-            );
-            assert_eq!(selection.request.target.driver, "amdgpu");
-            assert!(selection.recipe.image.url().contains(GSP_REVISION));
-            assert_eq!(selection.recipe.license.member, "LICENSES/LICENSE.amdgpu");
-        }
-        // One shared notice beside the twelve images.
-        assert_eq!(plan.artifacts().len(), 13);
-    }
-
-    #[test]
-    fn amdgpu_files_are_pinned_once_under_the_amdgpu_notice() {
-        let mut devices = Vec::new();
-        for (family, ids, files) in AMDGPU_FAMILIES {
-            for device in *ids {
-                assert!(!devices.contains(device), "{family} {device:04x}");
-                devices.push(*device);
-            }
-            for file in *files {
-                assert!(amdgpu_member(file, "amd").is_some(), "{family} {file}");
-            }
-        }
-        for (index, recipe) in AMDGPU.iter().enumerate() {
-            let member = recipe.image.member;
-            assert!(member.starts_with("amdgpu/"), "{member}");
-            assert!(
-                AMDGPU[..index]
-                    .iter()
-                    .all(|other| other.image.member != member),
-                "{member}"
-            );
-            assert!(
-                AMDGPU_FAMILIES
-                    .iter()
-                    .any(|(_, _, files)| files.contains(&member)),
-                "{member} has no family"
-            );
-            assert_eq!(recipe.license.member, "LICENSES/LICENSE.amdgpu");
-            assert_eq!(recipe.image.revision, GSP_REVISION);
-            assert_eq!(recipe.image.sha256.len(), 64);
-        }
-        assert_eq!(
-            amdgpu_member("amdgpu/gc_10_3_6_ce.bin", "nvidia").map(|_| ()),
-            None
-        );
-        assert_eq!(
-            amdgpu_member("amdgpu/gc_11_0_0_pfp.bin", "amd").map(|_| ()),
-            None
-        );
     }
 
     fn xe_files(device: u16) -> Vec<alloc::string::String> {
@@ -3388,6 +3013,69 @@ mod tests {
             assert!(
                 Plan::select(&mediatek_bluetooth(name, hardware, revision)).is_err(),
                 "{revision}"
+            );
+        }
+    }
+
+    fn realtek_bluetooth(name: &str, hardware: &str, revision: &str) -> Inventory {
+        let mut request =
+            wifi_inventory("realtek-bluetooth-usb-epatch-v2", name, hardware).requests()[0].clone();
+        request.target.revision = revision.into();
+        // The configuration's own minimum, as the driver asks for it.
+        request.minimum_bytes = 6;
+        let mut observed = Inventory::default();
+        observed.observe(request.view()).unwrap();
+        observed
+    }
+
+    #[test]
+    fn realtek_bluetooth_recipes_follow_the_rtl8852bu_rom_and_the_config_link() {
+        // A TX20E's Bluetooth half, as `Identity::revision_label` names it.
+        let rom = "epatch-v2:hci-0b-000b:lmp-0b-8852:manufacturer-005d:register-8852-none:rom-01:security-00-00";
+        let image = "rtl_bt/rtl8852bu_fw.bin";
+        let config = "rtl_bt/rtl8852bu_config.bin";
+        let plan = Plan::select(&realtek_bluetooth(image, "usb:13d3:3570:0000", rom)).unwrap();
+        assert_eq!(plan.selections[0].recipe.image.member, image);
+        assert_eq!(plan.artifacts().len(), 2);
+        let recipe = plan.selections[0].recipe;
+        assert_eq!(
+            (recipe.image.revision, recipe.license.member),
+            (
+                WIFI_FIRMWARE_REVISION,
+                "LICENSES/LICENCE.rtlwifi_firmware.txt"
+            )
+        );
+        // linux-firmware links the configuration to the 8761BU's.
+        let plan = Plan::select(&realtek_bluetooth(config, "usb:13d3:3570:0000", rom)).unwrap();
+        assert_eq!(plan.selections[0].request.name, config);
+        assert_eq!(
+            plan.selections[0].recipe.image.member,
+            "rtl_bt/rtl8761bu_config.bin"
+        );
+        assert_eq!(plan.selections[0].recipe.image.length, 6);
+        for (name, hardware, revision) in [
+            (
+                image,
+                "usb:13d3:3570:0000",
+                rom.replace("lmp-0b-8852", "lmp-0b-8761"),
+            ),
+            (
+                image,
+                "usb:13d3:3570:0000",
+                rom.replacen("epatch-v2", "epatch-v1", 1),
+            ),
+            (image, "usb:13d3:3570", rom.into()),
+            (image, "pci:10ec:b852:0000", rom.into()),
+            ("rtl_bt/rtl8761bu_fw.bin", "usb:13d3:3570:0000", rom.into()),
+            (
+                "rtl_bt/rtl8761bu_config.bin",
+                "usb:13d3:3570:0000",
+                rom.into(),
+            ),
+        ] {
+            assert!(
+                Plan::select(&realtek_bluetooth(name, hardware, &revision)).is_err(),
+                "{name} {hardware} {revision}"
             );
         }
     }

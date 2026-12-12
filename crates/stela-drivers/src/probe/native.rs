@@ -9,7 +9,12 @@ use crate::{
     bus::{
         dma::{DomainAllocator, mapping::DmaDomain},
         mmio::owned::{CacheAttribute, Mapping, Protection},
-        pci::{Address, Bar, ConfigSpace, Function, msix::MappedBar, owned::OwnedConfig},
+        pci::{
+            Address, Bar, ConfigSpace, Function,
+            msix::MappedBar,
+            owned::OwnedConfig,
+            requester::preparation::{Attachment, BoundRequester, PreparingRequester},
+        },
         vmd,
     },
     net::{
@@ -71,8 +76,10 @@ pub(super) enum Kind {
     IntelWifi,
     /// A MediaTek Wi-Fi function; only MT7925 attaches.
     MediatekWifi,
-    /// A Realtek Wi-Fi function; only RTL8822C attaches.
+    /// An RTL8822C, which attaches as an rtw88 station.
     RealtekWifi,
+    /// An RTL8852BE, which attaches as an rtw89 station.
+    RealtekAxWifi,
     /// An Intel PCIe Bluetooth function, as `btintel_pcie_table` lists them.
     IntelBluetooth,
     /// A Broadcom PCIe Bluetooth function, as `bcm4377_devid_table` lists
@@ -112,6 +119,11 @@ impl Kind {
             && realtek_wifi::identity::RTL8822C_DEVICES.contains(&function.device)
         {
             Some(Self::RealtekWifi)
+        } else if function.vendor == 0x10ec
+            && function.class[..2] == [2, 0x80]
+            && realtek_wifi::identity::RTL8852B_DEVICES.contains(&function.device)
+        {
+            Some(Self::RealtekAxWifi)
         } else if function.vendor == 0x8086 && intel_pcie::DEVICE_IDS.contains(&function.device) {
             Some(Self::IntelBluetooth)
         } else if function.vendor == 0x14e4
@@ -145,10 +157,24 @@ impl Kind {
             Self::IntelWifi => "iwlwifi Wi-Fi (with --wifi)",
             Self::MediatekWifi => "mt7925 Wi-Fi (with --wifi)",
             Self::RealtekWifi => "rtw88 Wi-Fi (with --wifi)",
+            Self::RealtekAxWifi => "rtw89 Wi-Fi (with --wifi)",
             Self::IntelBluetooth => "Intel PCIe Bluetooth",
             Self::Bcm4377 => "bcm4377 Bluetooth",
             Self::Hda => "HD Audio",
             Self::Usb4 => "USB4/Thunderbolt NHI",
+        }
+    }
+
+    /// The Wi-Fi station this kind attaches as, by the name the network's
+    /// log gives its adapter (Linux's module for the chip); `None` for a
+    /// kind that attaches no radio.
+    pub(super) fn radio(self) -> Option<&'static str> {
+        match self {
+            Self::IntelWifi => Some("iwlwifi"),
+            Self::MediatekWifi => Some("mt7925e"),
+            Self::RealtekWifi => Some("rtw88_8822ce"),
+            Self::RealtekAxWifi => Some("rtw89_8852be"),
+            _ => None,
         }
     }
 }
@@ -160,6 +186,28 @@ pub(super) struct Bridge {
     pub(super) secondary: u8,
     /// The ASPM Control field of its PCIe Link Control.
     pub(super) aspm: u16,
+}
+
+/// The ports between the function at `address` and its root complex,
+/// nearest first, as Linux's `pci_upstream_bridge` walk finds them, each as
+/// the scan read it. The walk ends at the root bus, or at a bridge whose
+/// configuration did not read.
+pub(super) fn ports_above(
+    bridges: &[Bridge],
+    ports: &[super::UpstreamPort],
+    address: Address,
+) -> Vec<super::UpstreamPort> {
+    let mut above = Vec::new();
+    let mut bus = address.bus;
+    // Each step goes to a lower bus, so the walk ends.
+    while let Some(bridge) = upstream(bridges, address.segment, bus) {
+        let Some(port) = ports.iter().find(|port| port.address == bridge.address) else {
+            break;
+        };
+        above.push(*port);
+        bus = bridge.address.bus;
+    }
+    above
 }
 
 /// The bridge whose secondary bus is `bus`: Linux's `bus->self`.
@@ -194,11 +242,22 @@ fn mediatek_identity<C: ConfigSpace>(
     })
 }
 
-/// A function claimed from the mount, before any device effect.
+/// A Wi-Fi function prepared from the mount, before its firmware engines
+/// are stopped: the original configuration/root owner, the timer its power
+/// and reset waits use, and the BARs read while it is stopped.
 struct Claimed {
+    requester: PreparingRequester,
+    timer: Rc<dyn crate::bus::pci::power::Timer>,
+    bars: [Option<Bar>; 6],
+}
+
+/// A Wi-Fi function whose firmware engines a function-level reset stopped,
+/// with its own DMA domain bound: the state a driver may enable Bus Master
+/// and load firmware in. The attachment keeps the domain's binding alive.
+struct Quiesced {
     function: Function<OwnedConfig>,
     domain: Arc<dyn DmaDomain>,
-    bars: [Option<Bar>; 6],
+    attachment: Attachment,
 }
 
 #[expect(
@@ -206,30 +265,75 @@ struct Claimed {
     reason = "The shared error preserves exact source and cleanup causes without allocating on propagation."
 )]
 fn claim(services: &dyn NativeServices, address: Address) -> Result<Claimed, Failure> {
-    // The Wi-Fi drivers set Bus Master before they reset their engines, so
-    // they produce no quiescence receipt yet: the function stays unmastered,
-    // and the seal refuses that write.
-    let requester = super::services::claim_unmastered(services, address)
+    let mut requester = services
+        .prepare_requester(address)
         .map_err(|error| (Error::Native(error), None))?;
-    let (requester, binding) = match requester.into_dma_binding() {
-        Ok(value) => value,
-        Err((error, owner)) => {
-            return Err(keep_error(Error::Native(ServiceError::Claim(error)), owner));
-        }
-    };
-    let domain = match services.domain(binding) {
-        Ok(domain) => domain,
+    let timer = match services.minimum_delay() {
+        Ok(timer) => timer,
         Err(error) => return Err(keep_error(Error::Native(error), requester)),
     };
-    let mut function = requester.into_function();
-    let bars = match function.bars() {
+    // The mount parked the function, so a D3hot function's BARs may read
+    // clear. Bring it to D0 before reading or sizing them; memory decoding
+    // and Bus Master stay as the mount left them, sealed off.
+    if let Err(error) = requester.function_mut().power_up(&*timer) {
+        return Err(keep_error(Error::Device(error), requester));
+    }
+    let bars = match requester.function_mut().bars() {
         Ok(bars) => bars,
-        Err(error) => return Err(keep_error(error, (function, domain))),
+        Err(error) => return Err(keep_error(error, requester)),
     };
     Ok(Claimed {
-        function,
-        domain,
+        requester,
+        timer,
         bars,
+    })
+}
+
+/// Stop the firmware engines the device start left running and bind this
+/// driver's DMA domain, as Linux's `pci_reset_function` before a probe.
+/// The function-level reset (FLR, else D3hot-to-D0) is the stop; the bus
+/// above it is reset where the function offers neither. Bus Master stays
+/// sealed through both, and finalization releases the seal without setting
+/// it: the caller enables it after the new domain is bound.
+fn quiesce(claimed: Claimed) -> Result<Quiesced, Failure> {
+    let Claimed {
+        mut requester,
+        timer,
+        ..
+    } = claimed;
+    let stopped = (|| -> Result<(), crate::block::BlockError> {
+        requester.function_mut().power_up(&*timer)?;
+        requester.function_mut().enable_polled_decode()?;
+        let method = requester.function_mut().reset(&*timer)?;
+        if method.is_none() {
+            requester.reset_bus(&*timer)?;
+        }
+        requester.function_mut().power_up(&*timer)?;
+        Ok(())
+    })();
+    if let Err(error) = stopped {
+        return Err(keep_error(Error::Device(error), requester));
+    }
+    // SAFETY: the function-level or bus reset above stopped every firmware
+    // engine; no firmware, IRQ or worker user of this owner exists, the
+    // original configuration/BARs/DMA backing stay kept, and finalization
+    // drains the original root before binding the new domain.
+    let receipt = unsafe { requester.acknowledge_quiescence() };
+    let BoundRequester {
+        requester,
+        attachment,
+    } = match receipt.finalize() {
+        Ok(bound) => bound,
+        Err(failure) => {
+            let error = Error::Preparation(failure.error);
+            return Err((error, Some(Box::new(failure))));
+        }
+    };
+    let domain = attachment.domain();
+    Ok(Quiesced {
+        function: requester.into_function(),
+        domain,
+        attachment,
     })
 }
 
@@ -471,8 +575,9 @@ pub type IntelWifi = wifi::intel::link::Station<
     wifi::intel::radio::bios::service::native::NativeBios,
 >;
 
-/// The owners an MT7925 station keeps: its claimed function and BAR0.
-pub type MediatekOwner = (Function<OwnedConfig>, Mapping);
+/// The owners an MT7925 station keeps: its claimed function, DMA binding and
+/// BAR0.
+pub type MediatekOwner = (Function<OwnedConfig>, Attachment, Mapping);
 
 /// An MT7925 station over its owned function and BAR0.
 pub type MediatekWifi = mediatek::station::Wifi<MediatekOwner>;
@@ -493,18 +598,14 @@ pub(super) unsafe fn mediatek_wifi(
     completion: Option<crate::bus::irq::MsiMessage>,
     mut inputs: mediatek::attach::Inputs,
 ) -> Result<Located<mediatek::attach::Attached<MediatekOwner>>, Failure> {
-    let Claimed {
-        mut function,
-        domain,
-        bars,
-    } = claim(services, address)?;
-    let pci = match mediatek_identity(&mut function) {
+    let mut claimed = claim(services, address)?;
+    let pci = match mediatek_identity(claimed.requester.function_mut()) {
         Ok(pci) => pci,
-        Err(error) => return Err(keep_error(error, (function, domain))),
+        Err(error) => return Err(keep_error(error, claimed.requester)),
     };
-    let registers = match map(services, address, &bars, 0) {
+    let registers = match map(services, address, &claimed.bars, 0) {
         Ok(registers) => registers,
-        Err(error) => return Err(keep_error(Error::Native(error), (function, domain))),
+        Err(error) => return Err(keep_error(Error::Native(error), claimed.requester)),
     };
     let (base, bytes) = match registers
         .bytes()
@@ -514,9 +615,17 @@ pub(super) unsafe fn mediatek_wifi(
         Err(error) => {
             return Err(keep_error(
                 Error::Native(ServiceError::Mapping(error)),
-                (function, domain, registers),
+                (claimed.requester, registers),
             ));
         }
+    };
+    let Quiesced {
+        mut function,
+        domain,
+        attachment,
+    } = match quiesce(claimed) {
+        Ok(quiesced) => quiesced,
+        Err(failure) => return Err(failure),
     };
     let configured = (|| -> Result<bool, Error> {
         let interrupt = function.interrupts()?.msi;
@@ -531,13 +640,15 @@ pub(super) unsafe fn mediatek_wifi(
     })();
     inputs.vector = match configured {
         Ok(vector) => vector,
-        Err(error) => return Err(keep_error(error, (function, domain, registers))),
+        Err(error) => {
+            return Err(keep_error(error, (function, domain, attachment, registers)));
+        }
     };
     #[expect(
         clippy::arc_with_non_send_sync,
         reason = "The serialized BAR and queue retainers require Arc<dyn Any>; this PCI custody remains !Send and !Sync."
     )]
-    let owner = Arc::new((function, registers));
+    let owner = Arc::new((function, attachment, registers));
     let kept = Box::new(owner.clone()) as Box<dyn Any>;
     // SAFETY: the mount claimed the stopped function, mapped its BAR0
     // uncached and supplied an isolating domain; `owner` keeps the function
@@ -549,6 +660,300 @@ pub(super) unsafe fn mediatek_wifi(
         }),
         Err(error) => Err((Error::MediatekWifi(error), Some(kept))),
     }
+}
+
+/// BAR2 of a Realtek Wi-Fi function, where rtw88 and rtw89 find its
+/// registers (`rtw_pci_io_mapping`, `rtw89_pci_setup_mapping`), mapped, with
+/// the identity's configuration words and the MSI capability read: nothing
+/// written.
+struct RealtekWindow {
+    registers: Mapping,
+    base: core::ptr::NonNull<u8>,
+    bytes: usize,
+    bar2_bytes: u64,
+    subsystem_vendor: u16,
+    subsystem_device: u16,
+    pci_revision: u8,
+    msi: Option<crate::bus::pci::Msi>,
+}
+
+/// Map BAR2 of the Realtek Wi-Fi function at `address`, whose BARs are
+/// `bars`, and read its identity. A failure hands back the mapping, when
+/// there is one, for the caller to keep with the function.
+#[expect(
+    clippy::result_large_err,
+    reason = "a failed mapping or read hands back the mapping that must outlive the function's claim"
+)]
+fn realtek_window(
+    services: &dyn NativeServices,
+    address: Address,
+    function: &mut Function<OwnedConfig>,
+    bars: &[Option<Bar>; 6],
+) -> Result<RealtekWindow, (Error, Option<Mapping>)> {
+    let bar2_bytes = match bars[2] {
+        Some(Bar::Memory { size, .. }) => size,
+        _ => 0,
+    };
+    let registers =
+        map(services, address, bars, 2).map_err(|error| (Error::Native(error), None))?;
+    let (base, bytes) = match registers
+        .bytes()
+        .and_then(|bytes| Ok((registers.address(0, bytes)?, bytes)))
+    {
+        Ok(window) => window,
+        Err(error) => {
+            return Err((Error::Native(ServiceError::Mapping(error)), Some(registers)));
+        }
+    };
+    let read = (|| -> Result<_, Error> {
+        let config = function.config();
+        let identity = (
+            config.read16(0x2c)?,
+            config.read16(0x2e)?,
+            config.read8(0x08)?,
+        );
+        Ok((identity, function.interrupts()?.msi))
+    })();
+    match read {
+        Ok(((subsystem_vendor, subsystem_device, pci_revision), msi)) => Ok(RealtekWindow {
+            registers,
+            base,
+            bytes,
+            bar2_bytes,
+            subsystem_vendor,
+            subsystem_device,
+            pci_revision,
+            msi,
+        }),
+        Err(error) => Err((error, Some(registers))),
+    }
+}
+
+/// An RTL8852BE station on its hardware.
+pub type RealtekAxWifi = realtek_wifi::station::Wifi<realtek_wifi::ax::hardware::Hardware>;
+
+/// What a boot learned of an RTL8852BE: what it read before power-on and
+/// the attach's outcome, with its station, or the owners the device may
+/// still reach.
+pub(super) struct RealtekAx {
+    pub(super) unpowered: realtek_wifi::identity::Unpowered,
+    pub(super) outcome: realtek_wifi::ax::attach::Outcome,
+    /// The station, when its interface came up.
+    pub(super) station: Option<Located<RealtekAxWifi>>,
+    /// The function (with a station, its configuration space is the
+    /// station's, for a cold re-init), its BAR2 mapping, its requester's
+    /// preparation or DMA attachment, and without a station the register
+    /// interface, rings and channel once stage 1 ran: kept for the rest of
+    /// the boot, whatever happened.
+    pub(super) kept: Box<dyn Any>,
+}
+
+/// Take an RTL8852BE from its registers to a kept station for `join`
+/// (`realtek_wifi::ax::attach`), through stage 1, the listen `plan` asks
+/// for, and the station's start, over its requester's cold preparation, as
+/// the drivers that bus-master do.
+///
+/// Its identity is read first, as `rtw89_pci_probe` maps BAR2 and
+/// `rtw89_chip_info_setup` reads SYS_CFG1 in `rtw89_read_chip_ver` before
+/// `rtw89_mac_pwr_on`: with memory decoding on and bus mastering (sealed),
+/// INTx and MSI off, the read of SYS_CFG1 the one MMIO access. A chip
+/// `attach::admit` refuses, a CAV among them, is left so. An admitted one is
+/// stopped (`attach::quiesce`: its WL MAC off), its quiescence acknowledged
+/// and its requester bound to a domain of its own, which lifts the seal;
+/// then bus mastering is turned on for the rings, and its MSI too when a
+/// station is to start and `completion` gives a message; then stage 1
+/// runs, the chip is powered off again, and the listen and the station
+/// follow.
+///
+/// # Safety
+/// [`NativeServices`]' contract holds for `services`, nothing else reaches
+/// the function, and `inputs.pages` is the services' page source.
+#[expect(
+    clippy::result_large_err,
+    reason = "a failed preparation hands back the owners that must outlive it"
+)]
+pub(super) unsafe fn realtek_ax_wifi(
+    services: &dyn NativeServices,
+    address: Address,
+    completion: Option<crate::bus::irq::MsiMessage>,
+    inputs: realtek_wifi::ax::attach::Inputs<'static>,
+    plan: Option<&realtek_wifi::ax::radio::Plan<'_>>,
+    join: Result<realtek_wifi::ax::attach::Join, String>,
+) -> Result<RealtekAx, Failure> {
+    use crate::bus::pci::requester::preparation::BoundRequester;
+    use realtek_wifi::{
+        ax::{
+            attach::{self, Outcome, Refusal},
+            io::NativeIo,
+        },
+        identity::{Observed, Unpowered},
+    };
+    let mut requester = services
+        .prepare_requester(address)
+        .map_err(|error| (Error::Native(error), None))?;
+    let bars = match requester.function_mut().bars() {
+        Ok(bars) => bars,
+        Err(error) => return Err(keep_error(error, requester)),
+    };
+    let RealtekWindow {
+        registers,
+        base,
+        bytes,
+        bar2_bytes,
+        subsystem_vendor,
+        subsystem_device,
+        pci_revision,
+        msi,
+    } = match realtek_window(services, address, requester.function_mut(), &bars) {
+        Ok(window) => window,
+        Err((error, mapping)) => return Err(keep_error(error, (requester, mapping))),
+    };
+    // The mapping refuses a BAR2 too small to hold SYS_CFG1 here, so the
+    // read below cannot leave it.
+    let sys_cfg1 = match registers.address(0xf0, 4) {
+        Ok(sys_cfg1) => sys_cfg1,
+        Err(error) => {
+            return Err(keep_error(
+                Error::Native(ServiceError::Mapping(error)),
+                (requester, registers),
+            ));
+        }
+    };
+    if let Err(error) = requester.function_mut().enable_polled_decode() {
+        return Err(keep_error(error, (requester, registers)));
+    }
+    let function = requester.function_mut();
+    let observed = Observed {
+        vendor: function.vendor,
+        device: function.device,
+        subsystem_vendor,
+        subsystem_device,
+        pci_revision,
+        // SAFETY: `sys_cfg1` is the 4 bytes at 0xf0 of this function's
+        // owned, uncached BAR2 mapping, and memory decoding is on.
+        sys_cfg1: unsafe { crate::bus::mmio::Mmio::new(sys_cfg1.as_ptr() as u64, 4) }.read32(0),
+    };
+    let unpowered = Unpowered {
+        observed,
+        bar2_bytes,
+        msi: msi.is_some(),
+    };
+    let refused = |refusal, kept: Box<dyn Any>| RealtekAx {
+        unpowered,
+        outcome: Outcome::Refused(refusal),
+        station: None,
+        kept,
+    };
+    if let Err(refusal) = attach::admit(&unpowered, inputs.firmware) {
+        return Ok(refused(refusal, Box::new((requester, registers))));
+    }
+    let owner: Arc<dyn Any> = Arc::new(registers);
+    // SAFETY: `base` is this function's exclusive uncached BAR2 mapping of
+    // `bytes`, which `owner` keeps; nothing else programs the function, and
+    // the clock is the handoff's.
+    let mut io = match unsafe { NativeIo::new(base, bytes, owner.clone(), inputs.clock) } {
+        Ok(io) => io,
+        Err(error) => {
+            return Ok(refused(
+                Refusal::Window(error),
+                Box::new((requester, owner)),
+            ));
+        }
+    };
+    let found = match attach::quiesce(&mut io, observed_cut(&unpowered)) {
+        Ok(found) => found,
+        Err(refusal) => return Ok(refused(refusal, Box::new((requester, owner, io)))),
+    };
+    // SAFETY: the chip's WL MAC, which holds its DMAC and PCIe DMA, reads
+    // off, as `attach::quiesce` left it, and nothing powers it on again before
+    // the binding: no Stela submission, IRQ or worker exists, and bus
+    // mastering stayed off under the seal throughout. BAR2 stays kept.
+    let receipt = unsafe { requester.acknowledge_quiescence() };
+    let BoundRequester {
+        requester,
+        attachment,
+    } = match receipt.finalize() {
+        Ok(bound) => bound,
+        Err(failure) => {
+            return Err((
+                Error::Preparation(failure.error),
+                Some(Box::new((failure, owner, io))),
+            ));
+        }
+    };
+    let domain = attachment.domain();
+    let mut function = requester.into_function();
+    // Stage 1's rings need bus mastering, which the binding now allows; a
+    // station's causes signal by MSI where the engine gave a message. The
+    // chip raises none until the station's interface comes up and unmasks
+    // them.
+    let configured = (|| -> Result<bool, Error> {
+        function.enable_polled()?;
+        match (&join, completion, msi) {
+            (Ok(_), Some(message), Some(msi)) => {
+                function.enable_msi(msi, message)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    })();
+    let vector = match configured {
+        Ok(vector) => vector,
+        Err(error) => return Err(keep_error(error, (function, attachment, owner, io))),
+    };
+    let join = join.map(|join| attach::Join { vector, ..join });
+    // SAFETY: the function is stopped and bound to its own domain, with
+    // memory decoding and bus mastering on, INTx off and MSI on only for a
+    // station, whose vector `join` names; `owner` keeps BAR2, and the
+    // function, attachment, and the station or the rings and channel stay
+    // kept below for the rest of the boot.
+    let (outcome, kept) = unsafe {
+        attach::run(
+            io,
+            function.config(),
+            domain,
+            observed,
+            found,
+            &inputs,
+            plan,
+            join,
+        )
+    };
+    let (station, kept): (_, Box<dyn Any>) = match kept {
+        attach::Kept::Station(mut wifi) => {
+            // A firmware halt or watchdog brings the chip up cold again
+            // (`ax::ser`), which programs its configuration space as the
+            // start did: the station takes the function's own.
+            let restart = realtek_wifi::ax::hardware::Restart {
+                config: Box::new(function.into_config()),
+                firmware: inputs.firmware,
+            };
+            // SAFETY: `restart.config` is the configuration space of the
+            // function whose BAR2 the station's register interface reaches,
+            // which nothing else here programs while the station holds it.
+            unsafe { wifi.radio_mut().device_mut().restartable(restart) };
+            (
+                Some(Located {
+                    location: alloc::format!("{address}"),
+                    link: *wifi,
+                }),
+                Box::new((attachment, owner)),
+            )
+        }
+        kept => (None, Box::new((function, attachment, owner, kept))),
+    };
+    Ok(RealtekAx {
+        unpowered,
+        outcome,
+        station,
+        kept,
+    })
+}
+
+/// The cut SYS_CFG1 named before power-on; [`attach::admit`] refused a read
+/// that named none.
+fn observed_cut(unpowered: &realtek_wifi::identity::Unpowered) -> u8 {
+    unpowered.cut().unwrap_or_default()
 }
 
 /// An RTL8822C station on its hardware.
@@ -568,51 +973,51 @@ pub(super) unsafe fn realtek_wifi(
     completion: Option<crate::bus::irq::MsiMessage>,
     mut inputs: realtek_wifi::attach::Inputs,
 ) -> Result<Located<RealtekWifi>, Failure> {
-    let Claimed {
+    let mut claimed = claim(services, address)?;
+    let RealtekWindow {
+        registers,
+        base,
+        bytes,
+        subsystem_vendor,
+        subsystem_device,
+        pci_revision,
+        msi,
+        ..
+    } = match realtek_window(
+        services,
+        address,
+        claimed.requester.function_mut(),
+        &claimed.bars,
+    ) {
+        Ok(window) => window,
+        Err((error, mapping)) => return Err(keep_error(error, (claimed.requester, mapping))),
+    };
+    let Quiesced {
         mut function,
         domain,
-        bars,
-    } = claim(services, address)?;
-    let registers = match map(services, address, &bars, 2) {
-        Ok(registers) => registers,
-        Err(error) => return Err(keep_error(Error::Native(error), (function, domain))),
-    };
-    let (base, bytes) = match registers
-        .bytes()
-        .and_then(|bytes| Ok((registers.address(0, bytes)?, bytes)))
-    {
-        Ok(window) => window,
-        Err(error) => {
-            return Err(keep_error(
-                Error::Native(ServiceError::Mapping(error)),
-                (function, domain, registers),
-            ));
-        }
+        attachment,
+    } = match quiesce(claimed) {
+        Ok(quiesced) => quiesced,
+        Err(failure) => return Err(failure),
     };
     let configured = (|| -> Result<_, Error> {
         let link_control = crate::bus::pci::link_control_word(&function)?;
-        let config = function.config();
-        let identity = (
-            config.read16(0x2c)?,
-            config.read16(0x2e)?,
-            config.read8(0x08)?,
-        );
-        let interrupt = function.interrupts()?.msi;
         function.enable_polled()?;
-        let vector = match (completion, interrupt) {
+        let vector = match (completion, msi) {
             (Some(message), Some(msi)) => {
                 function.enable_msi(msi, message)?;
                 true
             }
             _ => false,
         };
-        Ok((link_control, identity, vector))
+        Ok((link_control, vector))
     })();
-    let (link_control, (subsystem_vendor, subsystem_device, pci_revision), vector) =
-        match configured {
-            Ok(configured) => configured,
-            Err(error) => return Err(keep_error(error, (function, domain, registers))),
-        };
+    let (link_control, vector) = match configured {
+        Ok(configured) => configured,
+        Err(error) => {
+            return Err(keep_error(error, (function, domain, attachment, registers)));
+        }
+    };
     inputs.link_control = link_control;
     inputs.vector = vector;
     let observed = realtek_wifi::identity::Observed {
@@ -628,7 +1033,7 @@ pub(super) unsafe fn realtek_wifi(
         clippy::arc_with_non_send_sync,
         reason = "The serialized Realtek backend retains Arc<dyn Any>; this PCI custody remains !Send and !Sync."
     )]
-    let owner: Arc<dyn Any> = Arc::new((function, registers));
+    let owner: Arc<dyn Any> = Arc::new((function, attachment, registers));
     let kept = Box::new(owner.clone()) as Box<dyn Any>;
     // SAFETY: the mount claimed the stopped function, mapped its BAR2 uncached
     // and supplied an isolating domain; `owner` keeps the function and mapping,
@@ -663,23 +1068,27 @@ pub(super) unsafe fn intel_wifi<B: wifi::intel::radio::bios::service::BiosIo>(
         .minimum_delay()
         .map_err(|error| (Error::Native(error), None))?;
     use wifi::intel::attach::{AttachError, Pci, attach};
-    let Claimed {
-        mut function,
-        domain,
-        bars,
-    } = claim(services, address)?;
-    let registers = match map(services, address, &bars, 0) {
+    let mut claimed = claim(services, address)?;
+    let registers = match map(services, address, &claimed.bars, 0) {
         Ok(registers) => registers,
-        Err(error) => return Err(keep_error(Error::Native(error), (function, domain))),
+        Err(error) => return Err(keep_error(Error::Native(error), claimed.requester)),
     };
     let window = match registers.address(0, 16384) {
         Ok(window) => window,
         Err(error) => {
             return Err(keep_error(
                 Error::Native(ServiceError::Mapping(error)),
-                (function, domain, registers),
+                (claimed.requester, registers),
             ));
         }
+    };
+    let Quiesced {
+        mut function,
+        domain,
+        attachment,
+    } = match quiesce(claimed) {
+        Ok(quiesced) => quiesced,
+        Err(failure) => return Err(failure),
     };
     let configured = (|| -> Result<_, Error> {
         let vendor = function.vendor;
@@ -724,11 +1133,14 @@ pub(super) unsafe fn intel_wifi<B: wifi::intel::radio::bios::service::BiosIo>(
     })();
     let (pci, vector) = match configured {
         Ok(configured) => configured,
-        Err(error) => return Err(keep_error(error, (function, domain, registers))),
+        Err(error) => {
+            return Err(keep_error(error, (function, domain, attachment, registers)));
+        }
     };
     let owner: Rc<dyn wifi::intel::boot::FunctionOwner> = Rc::new(IntelOwner {
         function: RefCell::new(function),
         _registers: registers,
+        _attachment: attachment,
         vector,
         minimum: minimum.clone(),
     });
@@ -778,6 +1190,7 @@ impl IntelVector {
 struct IntelOwner {
     function: RefCell<Function<OwnedConfig>>,
     _registers: Mapping,
+    _attachment: Attachment,
     vector: Option<IntelVector>,
     minimum: Rc<dyn crate::bus::pci::power::Timer>,
 }
@@ -1509,6 +1922,53 @@ mod tests {
             device: 0,
             function: 0,
         }
+    }
+
+    /// A discrete Navi card in a root port's slot: the card's own switch
+    /// (its upstream port on bus 1, its downstream port on bus 2) above the
+    /// GPU on bus 3, beside another slot's port.
+    #[test]
+    fn a_gpus_ports_run_from_its_switch_to_the_root_port() {
+        let at = |bus, device, function| Address {
+            segment: 0,
+            bus,
+            device,
+            function,
+        };
+        let bridge = |address, secondary| Bridge {
+            address,
+            secondary,
+            aspm: 0,
+        };
+        let port = |address: Address| super::super::UpstreamPort {
+            address,
+            config: [u32::from(address.bus); 64],
+        };
+        let (root, upstream, downstream, other) =
+            (at(0, 1, 1), at(1, 0, 0), at(2, 0, 0), at(0, 2, 0));
+        let bridges = [
+            bridge(other, 4),
+            bridge(downstream, 3),
+            bridge(root, 1),
+            bridge(upstream, 2),
+        ];
+        let ports = [port(upstream), port(root), port(downstream), port(other)];
+        let above = ports_above(&bridges, &ports, at(3, 0, 0));
+        assert_eq!(
+            above.iter().map(|port| port.address).collect::<Vec<_>>(),
+            [downstream, upstream, root]
+        );
+        assert_eq!(above[1].config, [1; 64]);
+        // A function on the root bus has none.
+        assert!(ports_above(&bridges, &ports, at(0, 8, 1)).is_empty());
+        // A port whose configuration did not read ends the walk there.
+        let above = ports_above(&bridges, &ports[..1], at(3, 0, 0));
+        assert!(above.is_empty());
+        let above = ports_above(&bridges, &[ports[2], ports[0]], at(3, 0, 0));
+        assert_eq!(
+            above.iter().map(|port| port.address).collect::<Vec<_>>(),
+            [downstream, upstream]
+        );
     }
 
     #[test]

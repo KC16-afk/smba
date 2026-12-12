@@ -59,31 +59,8 @@ jobs:
           done
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  app:
-    needs: version
-    runs-on: macos-26
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Build Stela.app
-        run: |
-          swift --version
-          # build.sh prints the bundle's path last.
-          app="$(bash "$APP/build.sh" | tee /dev/stderr | tail -1)"
-          [[ -f "$app/Contents/Info.plist" ]] || { echo "::error::$APP/build.sh named no app bundle: $app"; exit 1; }
-          # tar keeps the bundle's modes and code signature byte for byte.
-          tar -C "$(dirname "$app")" -cf Stela.app.tar Stela.app
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: stela-app
-          path: Stela.app.tar
-          if-no-files-found: error
-          retention-days: 7
-
   efi:
-    needs: [version, app]
+    needs: version
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
@@ -160,16 +137,6 @@ jobs:
           path: target/gpu
           key: nvk-${{ steps.keys.outputs.nvk }}-${{ hashFiles('xtask/src/gpu/**', 'crates/stela-driver-gpu/**', 'third_party/patches/**', 'third_party/*.sparse', '.github/spirv.sh') }}
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: stela-app
-          path: app
-
-      - name: Unpack Stela.app
-        run: |
-          tar -C app -xf app/Stela.app.tar
-          echo "STELA_APP=$PWD/app/Stela.app" >> "$GITHUB_ENV"
-
       - name: Fetch upstream sources
         run: cargo xtask gpu fetch
 
@@ -242,16 +209,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # glibc 2.35: Ubuntu 22.04, Debian 12, Fedora 36 and newer.
-          - os: ubuntu-22.04
-            platform: linux-x86_64
-            targets: x86_64-unknown-linux-gnu
+          # Windows only: the fork makes the PC stick from stela.exe. The
+          # Linux and macOS jobs still build the EFI image and Stela.app it
+          # embeds; only the Windows client is packaged.
           - os: windows-2025
             platform: windows-x86_64
             targets: x86_64-pc-windows-msvc
-          - os: macos-26
-            platform: macos-universal
-            targets: aarch64-apple-darwin x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -307,8 +270,10 @@ jobs:
       - name: Build stela
         run: |
           export STELA_EFI="$PWD/efi/stela.efi"
+          # As the release image, without the AMD port: no AMD firmware on
+          # the sticks it makes.
           for target in ${{ matrix.targets }}; do
-            cargo build --release --locked -p stela-cli --target "$target"
+            cargo build --release --locked -p stela-cli --no-default-features --target "$target"
           done
           mkdir -p "$ARCHIVE"
           case "$RUNNER_OS" in
@@ -375,7 +340,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           count="$(ls dist | wc -l)"
-          [[ "$count" == 4 ]] || { echo "::error::expected 3 archives and the source, found $count: $(ls dist)"; exit 1; }
+          [[ "$count" == 2 ]] || { echo "::error::expected the Windows archive and the source, found $count: $(ls dist)"; exit 1; }
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
           # The template's Changes section is empty: it is written by hand
           # on the published release.

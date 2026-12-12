@@ -329,6 +329,8 @@ fn inputs(options: &[u8], mut volume: FileSystem) -> Result<Inputs> {
         || system.install_source.is_some()
         || system.nor.is_some()
         || system.network_check.is_some()
+        || system.gpu_check
+        || system.wifi_check
         || system.audio_check.is_some()
         || !system.usb_storage.is_empty()
         || system.input
@@ -452,6 +454,15 @@ struct Runtime {
 }
 
 impl Runtime {
+    /// Whether one runtime region holds `start..end`: [`Self::map`] maps
+    /// each by identity in the loader's root, which the engine's stop
+    /// enters to reach those bytes.
+    fn maps(&self, start: u64, end: u64) -> bool {
+        self.descriptors
+            .iter()
+            .any(|&(region, pages, _, _)| region <= start && end <= region + pages * PAGE)
+    }
+
     /// Read before boot services end. Without SetVirtualAddressMap the
     /// firmware's runtime services run at their physical addresses.
     fn capture() -> Result<Self> {
@@ -656,6 +667,9 @@ pub(crate) fn boot(
     host_firmware: crate::host_firmware::Resources,
     snapshot: Option<Snapshot>,
 ) -> ! {
+    // An unattended run hands the PC back however it ends: its stop
+    // restarts it, and a hang before any stop meets the FCH's watchdog.
+    crate::fch_watchdog::arm_unattended(&options);
     // NVRAM chooses macOS or recoveryOS before any input is read. A machine
     // NVRAM holds in recovery mode waits at the startup choices, as LLB
     // waits for a restore host, until one that boots is chosen.
@@ -725,7 +739,8 @@ fn translation_store(
     // Without a memory map the pack gets nothing; the parts' sizing
     // reports the map's absence.
     let free = free_ram().map_or(0, |free| free.saturating_sub(pending));
-    let budget = stela_boot_core::host_memory::pack_budget(free, cores, cores);
+    let budget =
+        stela_boot_core::host_memory::pack_budget(free, cores, cores, crate::storage::gpu_plan());
     let Some(store) = crate::engine::translations::read(budget) else {
         crate::status::done("none on this USB");
         return (files, storage);
@@ -838,6 +853,11 @@ fn load(
     if let Some(power) = &power {
         crate::stop::arm(power, tsc_hz);
     }
+    // The Wi-Fi check runs unattended from the PC's own boot order and
+    // hands it back the same way.
+    if system.restart_at_stop || system.wifi_check {
+        crate::stop::restart_at_stop();
+    }
     let random_seed = match crate::entropy::retain_seed() {
         Ok((region, source)) => {
             output::arguments(format_args!("HOST entropy seeded source={source}\n"));
@@ -851,6 +871,15 @@ fn load(
 
     let remapping = crate::native_dma::firmware_units()?;
     let amd_tables = crate::native_dma::reserve_amd_tables(&remapping);
+    // The low zone for 32-bit DMA, whether or not an IOMMU is described:
+    // AMD-Vi is left off on a PC whose firmware display sits behind it. It
+    // is reserved when the storage pool is, for a boot that starts host
+    // devices, after the AMD-Vi tables, which need low memory more.
+    let dma32 = if storage.is_some() {
+        crate::native_memory::reserve_dma32(&image.ram)
+    } else {
+        Region::default()
+    };
 
     let mut native_mmio = crate::native_mmio::Prepared::capture().map_err(|error| {
         output::arguments(format_args!("NATIVE MMIO unavailable capture={error}\n"));
@@ -875,6 +904,9 @@ fn load(
     } = image;
     let memory::EngineMemory {
         heap,
+        gpu,
+        pages,
+        pages_held,
         kept_code,
         native_resources,
         native_task_allocations,
@@ -915,6 +947,9 @@ fn load(
         boot_disk[..take].copy_from_slice(&location.as_bytes()[..take]);
         boot_disk_bytes = take;
     }
+    // Before the firmware's exit, while its PCI bus driver keeps what it
+    // sized and the option ROMs it read.
+    let pci_map = crate::pci_io::firmware_map();
     let (device_skips, device_needs) = device_starts(&system);
     // Found now, through the firmware's own protocol; claimed as the first
     // act after the firmware's exit.
@@ -1147,8 +1182,13 @@ fn load(
             storage,
             host_firmware,
             power,
+            fch_watchdog: crate::fch_watchdog::hand_over(runtime.maps(
+                stela_boot_core::fch_watchdog::PM,
+                stela_boot_core::fch_watchdog::PM + stela_boot_core::fch_watchdog::SPAN,
+            )),
             efi_reset: runtime.reset,
             rsdp: storage::rsdp().unwrap_or(0),
+            pci_map,
             wifi_key: Region {
                 physical: wifi_key.as_ptr() as u64,
                 bytes: wifi_key.len() as u64,
@@ -1159,6 +1199,11 @@ fn load(
             native_mmio_capture,
             inactive_firmware_units,
             amd_tables,
+            gpu_share: gpu,
+            gpu_pages: pages,
+            gpu_pages_held: pages_held,
+            gpu_census: storage::gpu_census(),
+            dma32,
             device_skips,
             device_needs,
             stop_record: crate::stop_record::services(),

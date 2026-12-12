@@ -69,7 +69,7 @@ use stela_drivers::gpu::metal::open::PcieLink;
 use stela_drivers::{
     bus::{
         irq::{Disposition, Handler, IrqError, IrqRegistration, Route, Source},
-        mmio::owned::{self, CacheAttribute, Mapping, Protection},
+        mmio::owned::{self, CacheAttribute, Mapping},
         pci::{
             Bar, ConfigError, ConfigFailure, ConfigSpace, Function,
             owned::{ConfigRetention, OwnedConfig},
@@ -185,14 +185,197 @@ pub(super) unsafe fn keep_video_bios_table(rsdp: u64, root: u64) {
     }
 }
 
-/// The function's image in the kept VFCT table, as Linux takes it
-/// (`amdgpu_acpi_vfct_bios`), or nothing; a refused image is said once.
-fn platform_rom(adapter: &gpu::Adapter) -> &'static [u8] {
-    use stela_boot_core::vfct;
+/// The video BIOS a hybrid laptop's `ATRM` handed out during the PCI
+/// census (`stela_drivers::probe::gpu_methods::atrm`).
+static ATRM: AtomicPtr<stela_drivers::probe::gpu_methods::Atrm> = AtomicPtr::new(ptr::null_mut());
+
+/// Keeps what `ATRM` handed out for the claims, with a line.
+pub(super) fn keep_atrm(atrm: Option<stela_drivers::probe::gpu_methods::Atrm>) {
+    let Some(atrm) = atrm else { return };
+    output::arguments(format_args!(
+        "GPU: ATRM at {} on {} handed out {} bytes of video BIOS\n",
+        atrm.path,
+        atrm.owner,
+        atrm.image.len()
+    ));
+    let previous = ATRM.swap(Box::into_raw(Box::new(atrm)), Ordering::AcqRel);
+    if !previous.is_null() {
+        // SAFETY: only this function stores, from `Box::into_raw`, and the
+        // claims read it only after the census that calls this once.
+        drop(unsafe { Box::from_raw(previous) });
+    }
+}
+
+/// The firmware's PCI map and the option ROMs it kept, for the claims.
+struct FirmwareMap {
+    functions: Vec<stela_boot_core::pci_map::Function>,
+    /// Each display function's option ROM, by its place in `functions`.
+    roms: Vec<(usize, Vec<u8>)>,
+}
+
+static FIRMWARE_MAP: AtomicPtr<FirmwareMap> = AtomicPtr::new(ptr::null_mut());
+
+/// Keeps the firmware's PCI map (`pci_io::firmware_map`) and copies of the
+/// option ROMs it names.
+///
+/// # Safety
+/// `root` is the loader root that maps `region` and the copies it names,
+/// pages the boot kept. Called once, before any claim.
+pub(super) unsafe fn keep_pci_map(region: crate::handoff::Region, root: u64) {
+    if region.bytes == 0 {
+        return;
+    }
+    let map = {
+        // SAFETY: the caller's; the loader root maps the kept pages.
+        let _root = unsafe { super::storage::RestoreRoot::enter(root) };
+        let read = |range: Range<u64>| -> Vec<u8> {
+            // SAFETY: as above: kept pages the boot wrote before its exit.
+            unsafe {
+                core::slice::from_raw_parts(
+                    range.start as *const u8,
+                    (range.end - range.start) as usize,
+                )
+            }
+            .to_vec()
+        };
+        let Some(functions) = stela_boot_core::pci_map::decode(&read(
+            region.physical..region.physical + region.bytes,
+        )) else {
+            output::arguments(format_args!("GPU: the firmware's PCI map is unreadable\n"));
+            return;
+        };
+        let roms = functions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, function)| Some((index, read(function.rom.clone()?))))
+            .collect();
+        FirmwareMap { functions, roms }
+    };
+    FIRMWARE_MAP.store(Box::into_raw(Box::new(map)), Ordering::Release);
+}
+
+/// What the memory plan saw of the display controllers (`Handoff::gpu_census`).
+static CENSUS: AtomicPtr<stela_drivers::gpu::selection::Planned> = AtomicPtr::new(ptr::null_mut());
+
+/// Keeps what the memory plan saw of the display controllers, so the
+/// census takes the kinds it took. Called once, before any claim.
+pub(super) fn keep_census(census: Option<stela_drivers::gpu::selection::Planned>) {
+    if let Some(census) = census {
+        CENSUS.store(Box::into_raw(Box::new(census)), Ordering::Release);
+    }
+}
+
+fn planned_census() -> Option<&'static stela_drivers::gpu::selection::Planned> {
     // SAFETY: stored once before any claim and never freed.
-    let Some(table) = (unsafe { VIDEO_BIOS_TABLE.load(Ordering::Acquire).as_ref() }) else {
+    unsafe { CENSUS.load(Ordering::Acquire).as_ref() }
+}
+
+fn firmware_map() -> Option<&'static FirmwareMap> {
+    // SAFETY: stored once before any claim and never freed.
+    unsafe { FIRMWARE_MAP.load(Ordering::Acquire).as_ref() }
+}
+
+/// The function's platform ROM, a video BIOS image firmware publishes
+/// apart from the function, which Linux keeps as `pci_dev::rom` and amdgpu
+/// reads when the places it searches first hold none
+/// (`amdgpu_read_platform_bios`). Linux's own places come in amdgpu's order,
+/// those its ACPI support reads first, as Stela's Linux profile has none:
+/// `ATRM` for a discrete GPU (`amdgpu_atrm_get_bios`), then the `VFCT`
+/// image (`amdgpu_acpi_vfct_bios`), then the option ROM copy the firmware
+/// kept (x86 Linux's `pci_dev::rom` from its EFI stub). One line says which.
+/// A driver that does not read its video BIOS from those places
+/// (`Kernel::reads_rom`) gets the `VFCT` image alone, as every claim did.
+fn platform_rom(adapter: &gpu::Adapter, kernel: &gpu::stack::Kernel) -> &'static [u8] {
+    let address = adapter.address;
+    if kernel.reads_rom
+        && let Some(image) = atrm_image(adapter, (kernel.integrated)(adapter))
+    {
+        return image;
+    }
+    if let Some(image) = vfct_image(adapter) {
+        return image;
+    }
+    if !kernel.reads_rom {
+        return &[];
+    }
+    let Some(map) = firmware_map() else {
         return &[];
     };
+    let Some((_, image)) = map.roms.iter().find(|(index, _)| {
+        let function = &map.functions[*index];
+        (
+            function.segment,
+            function.bus,
+            function.device,
+            function.function,
+        ) == (
+            address.segment,
+            address.bus,
+            address.device,
+            address.function,
+        )
+    }) else {
+        return &[];
+    };
+    output::arguments(format_args!(
+        "GPU {address}: video BIOS of {} bytes from the option ROM the firmware read, given to \
+         Linux as its platform ROM\n",
+        image.len()
+    ));
+    image
+}
+
+/// `ATRM`'s image for an AMD GPU amdgpu takes as discrete
+/// (`amdgpu_get_bios_dgpu` asks `ATRM` first; its APU path never does):
+/// one its table names and does not flag as an APU, or one it identifies by
+/// discovery whose image names it, as only the probe tells those apart.
+/// Only an ATOM BIOS, as `check_atom_bios` takes one.
+fn atrm_image(adapter: &gpu::Adapter, integrated: bool) -> Option<&'static [u8]> {
+    use stela_boot_core::video_bios;
+    use stela_loader::host_firmware::recipes::AmdGpu;
+    if adapter.vendor != gpu::Vendor::Amd || integrated {
+        return None;
+    }
+    // Whether amdgpu takes it as discrete: yes for one its table names
+    // without the APU flag; unknown before the probe for a discovered one.
+    let discrete = match AmdGpu::of(adapter.device) {
+        AmdGpu::Named(..) => Some(true),
+        AmdGpu::Discovered => None,
+        AmdGpu::LeftToRadeon | AmdGpu::LeftOut(_) => return None,
+    };
+    // SAFETY: stored once by the census before any claim and never freed.
+    let atrm = unsafe { ATRM.load(Ordering::Acquire).as_ref() }?;
+    let address = adapter.address;
+    let image = atrm.image.as_slice();
+    let names_it = video_bios::names(image) == Some((0x1002, adapter.device));
+    if !video_bios::atom(image) || (discrete.is_none() && !names_it) {
+        output::arguments(format_args!(
+            "GPU {address}: ATRM's {} bytes at {} are not taken: {}\n",
+            image.len(),
+            atrm.path,
+            if video_bios::atom(image) {
+                "the image names another device and amdgpu decides only at its probe whether this one is discrete"
+            } else {
+                "they are no ATOM BIOS"
+            }
+        ));
+        return None;
+    }
+    output::arguments(format_args!(
+        "GPU {address}: video BIOS of {} bytes from ATRM at {}, given to Linux as its platform \
+         ROM\n",
+        image.len(),
+        atrm.path
+    ));
+    Some(image)
+}
+
+/// The function's image in the kept VFCT table, as Linux takes it
+/// (`amdgpu_acpi_vfct_bios`); a refused image is said once.
+fn vfct_image(adapter: &gpu::Adapter) -> Option<&'static [u8]> {
+    use stela_boot_core::vfct;
+    // SAFETY: stored once before any claim and never freed.
+    let table = unsafe { VIDEO_BIOS_TABLE.load(Ordering::Acquire).as_ref() }?;
     let address = adapter.address;
     let function = vfct::Function {
         bus: address.bus,
@@ -212,16 +395,107 @@ fn platform_rom(adapter: &gpu::Adapter) -> &'static [u8] {
                 "GPU {address}: video BIOS of {} bytes from the ACPI VFCT table, given to Linux as its platform ROM\n",
                 image.bytes.len()
             ));
-            &table[image.bytes]
+            Some(&table[image.bytes])
         }
-        Err(vfct::Error::NoImage) => &[],
+        Err(vfct::Error::NoImage) => None,
         Err(error) => {
             output::arguments(format_args!(
                 "GPU {address}: the ACPI VFCT table's image is refused ({error:?}); the driver looks for its video BIOS elsewhere\n"
             ));
-            &[]
+            None
         }
     }
+}
+
+/// The expansion ROM BAR's register, its enable bit and its address bits.
+const ROM_BAR: u16 = 0x30;
+const ROM_ENABLE: u32 = 1;
+const ROM_ADDRESS: u32 = 0xffff_f800;
+
+/// The function's expansion ROM BAR as Linux's PCI core leaves it for
+/// `pci_map_rom`, decoding off: sized, and kept where firmware assigned it
+/// inside the window above it, else placed in that window clear of every
+/// BAR the firmware sized below it (`stela_boot_core::pci_map::rom_room`),
+/// as Linux assigns an unassigned resource. The region for Linux's
+/// `PCI_ROM_RESOURCE` and its reservation, or `None` with a line where the
+/// function has no ROM BAR or no room is found; the BAR is then put back
+/// as firmware left it.
+fn expansion_rom(
+    services: &dyn NativeServices,
+    function: &mut Function<OwnedConfig>,
+) -> Option<(Region, owned::Resource)> {
+    use stela_boot_core::{pci_map::rom_room, video_bios::rom_size};
+    /// Linux's `IORESOURCE_READONLY` and `IORESOURCE_SIZEALIGN`.
+    const RESOURCE_READONLY: u64 = 0x4000;
+    const RESOURCE_SIZEALIGN: u64 = 0x4_0000;
+    let address = function.address;
+    let config = function.config();
+    let original = config.read32(ROM_BAR).ok()?;
+    // Sized with its decoding off, as `pci_read_bases` sizes it.
+    let read = config
+        .write32(ROM_BAR, ROM_ADDRESS)
+        .and_then(|()| config.read32(ROM_BAR));
+    let put_back = |config: &mut OwnedConfig| config.write32(ROM_BAR, original & !ROM_ENABLE);
+    let Some(size) = read.ok().and_then(rom_size).map(u64::from) else {
+        let _ = put_back(config);
+        return None;
+    };
+    // A ROM smaller than a page takes a page, aligned to it.
+    let span = size.max(PAGE);
+    let claim = |start: u64| {
+        services.bar_resource(
+            address,
+            Bar::Memory {
+                address: start,
+                size: span,
+                prefetchable: false,
+                wide: false,
+            },
+        )
+    };
+    let assigned = u64::from(original & ROM_ADDRESS);
+    let region = |start: u64| Region {
+        start,
+        size,
+        flags: RESOURCE_MEMORY | RESOURCE_PREFETCHABLE | RESOURCE_READONLY | RESOURCE_SIZEALIGN,
+    };
+    // Firmware's place, when it is one: aligned and not the all-ones the
+    // firmware's own sizing left.
+    if assigned != 0
+        && assigned.is_multiple_of(span)
+        && assigned != u64::from(ROM_ADDRESS) & !(size - 1)
+        && let Ok(resource) = claim(assigned)
+    {
+        let _ = put_back(config);
+        output::arguments(format_args!(
+            "GPU {address}: its expansion ROM of {size} bytes stays where firmware placed it, at \
+             {assigned:#x}\n"
+        ));
+        return Some((region(assigned), resource));
+    }
+    let placed = firmware_map()
+        .and_then(|map| rom_room(&map.functions, address.segment, address.bus, span))
+        .filter(|&start| start + span <= 1 << 32);
+    let found = placed.and_then(|start| {
+        let resource = claim(start).ok()?;
+        config.write32(ROM_BAR, start as u32).ok()?;
+        Some((region(start), resource))
+    });
+    match &found {
+        Some((region, _)) => output::arguments(format_args!(
+            "GPU {address}: its expansion ROM of {size} bytes, unassigned by firmware, placed at \
+             {:#x} in the window above it, decoding off, as Linux assigns it\n",
+            region.start
+        )),
+        None => {
+            let _ = put_back(config);
+            output::arguments(format_args!(
+                "GPU {address}: its expansion ROM of {size} bytes has no place in the window above \
+                 it; its driver reads its video BIOS from the other places it searches\n"
+            ));
+        }
+    }
+    found
 }
 
 /// Who runs PE work on the boot CPU, once the PEs run.
@@ -367,16 +641,15 @@ struct MsiSource {
     msi: Msi,
     /// The function the route was attached for, which only it may program.
     requester: stela_drivers::bus::pci::requester::RequesterId,
-    programmed: bool,
     event: stela_linux::service::IrqEvent,
     environment: *const Environment,
     line: u32,
 }
 
 // SAFETY: the function was stopped when claimed, with no route of its own.
-// Nothing here frees: config/capability stay with the registration. Terminal
-// engine/payload/Linux-work joining is unavailable, so a programmed route's
-// close refuses and retains owners even if nouveau masked its local source.
+// Nothing here frees: config/capability stay with the registration. A close
+// turns the message off and reads it back before the registry drains the
+// vector, and joins Linux's work for the line (`quiesce`, `synchronize`).
 unsafe impl Source for MsiSource {
     fn mask(&mut self) -> Result<(), IrqError> {
         let command = self.config.read16(4)?;
@@ -395,12 +668,20 @@ unsafe impl Source for MsiSource {
         }
         Ok(())
     }
+    /// The function sends no message after this: `mask` turns MSI off and
+    /// reads the capability back. That read's completion cannot pass a
+    /// posted write the function sent before (PCIe ordering; a message
+    /// write carries no Relaxed Ordering), so every earlier message has
+    /// reached the root complex when it returns, and the registry then
+    /// waits for the vector's request and in-flight count to drain. Linux's
+    /// `free_irq` waits for no more. Linux's own work for the line is joined
+    /// in `synchronize`.
     fn quiesce(&mut self) -> Result<(), IrqError> {
-        if self.programmed {
-            // GPU engine/payload and Linux service work have no independent
-            // joined terminal acknowledgement here. Retain the old route.
-            return Err(IrqError::Unsupported);
-        }
+        self.mask()
+    }
+    /// As [`Self::quiesce`]: the function has one message and no other
+    /// producer of it, and the read back is its payload drain.
+    fn quiesce_for_fabric_fence(&mut self) -> Result<(), IrqError> {
         self.mask()
     }
     fn route_kind(&self) -> stela_drivers::bus::irq::RouteKind {
@@ -417,7 +698,6 @@ unsafe impl Source for MsiSource {
             return Err(IrqError::Route);
         };
         let data = u16::try_from(message.data).map_err(|_| IrqError::Route)?;
-        self.programmed = true;
         self.msi
             .program(&mut self.config, message.address, data)
             .map_err(IrqError::from)
@@ -527,11 +807,20 @@ struct Host {
     lines: RefCell<Vec<Line>>,
     /// The unsupported operations already reported.
     reported: RefCell<BTreeSet<String>>,
+    /// Linux's last line and its repeats in a row, which are counted, not
+    /// written again ([`stela_boot_core::repeated_lines`]).
+    repeats: RefCell<stela_boot_core::repeated_lines::Repeats>,
+    /// How often each `WARN` site fired: a site that fires on every
+    /// interrupt or frame prints at its first and each power of two.
+    warned: RefCell<stela_boot_core::gpu_triage::Repeats>,
     /// The first error Linux reported, which a stop before the start
     /// finished names as the reason the GPU did not start.
     first_error: RefCell<Option<String>>,
     /// What GSP-RM said about its start, which that reason then names.
     gsp_start: RefCell<stela_boot_core::gpu_status::GspStart>,
+    /// Each claimed GPU's PCI address and maker, which that reason names
+    /// the failed GPU by.
+    gpus: Vec<(String, gpu::Vendor)>,
 }
 
 impl Host {
@@ -562,7 +851,33 @@ impl Host {
     }
 
     fn report(&self, line: core::fmt::Arguments<'_>) {
-        output::arguments(format_args!("LINUX {line}\n"));
+        use stela_boot_core::repeated_lines::Verdict;
+        // A report made while one is being counted is written as it is.
+        let verdict = self
+            .repeats
+            .try_borrow_mut()
+            .map_or(Verdict::Write { repeated: None }, |mut repeats| {
+                repeats.line(line)
+            });
+        match verdict {
+            Verdict::Write { repeated } => {
+                if let Some(count) = repeated {
+                    output::arguments(format_args!(
+                        "LINUX {}\n",
+                        stela_boot_core::repeated_lines::Counted { count, ended: true }
+                    ));
+                }
+                output::arguments(format_args!("LINUX {line}\n"));
+            }
+            Verdict::Repeat { count: Some(count) } => output::arguments(format_args!(
+                "LINUX {}\n",
+                stela_boot_core::repeated_lines::Counted {
+                    count,
+                    ended: false
+                }
+            )),
+            Verdict::Repeat { count: None } => {}
+        }
     }
 
     /// Whether Linux runs on a processor in the boot CPU's place, which
@@ -671,17 +986,31 @@ impl Platform for Host {
             ),
             Some(_) => (None, None),
         };
+        let maker = failed_start
+            .as_deref()
+            .and_then(|error| stela_boot_core::gpu_status::failed_maker(error, &self.gpus));
         output::fatal(stela_boot_core::gpu_status::driver_stopped(
             message,
             failed_start.as_deref(),
             firmware.as_deref(),
+            maker,
         ))
     }
 
     fn warn(&self, file: &CStr, line: i32, condition: Option<&CStr>) {
         let file = file.to_str().unwrap_or("(not UTF-8)");
         let condition = condition.and_then(|text| text.to_str().ok()).unwrap_or("");
-        self.report(format_args!("WARN {file}:{line} {condition}"));
+        // Counted without allocating, as a WARN may come while the heap is
+        // exhausted; one raised while a count is made, from the line sink
+        // below it, is written as it is.
+        let seen = match self.warned.try_borrow_mut() {
+            Ok(mut warned) => warned.count(format_args!("{file}:{line}")),
+            Err(_) => Some(stela_boot_core::gpu_triage::Seen::First),
+        };
+        let Some(seen) = seen else {
+            return;
+        };
+        self.report(format_args!("WARN {file}:{line} {condition}{seen}"));
     }
 
     fn unsupported(&self, operation: &CStr) {
@@ -799,7 +1128,6 @@ impl Platform for Host {
             config: line.config.clone(),
             msi,
             requester: line.custody.requester().clone(),
-            programmed: false,
             event: event.clone(),
             environment: self.environment.get(),
             line: irq,
@@ -902,15 +1230,25 @@ impl Platform for Host {
         };
         match registration.retire() {
             Err(error) => {
-                self.report(format_args!("interrupt {irq} action retained: {error:?}"));
+                // What retirement lacked, at which of its steps: Linux keeps
+                // the action and the line stays registered.
+                let step = registration.retire_step();
+                self.report(format_args!(
+                    "interrupt {irq} action retained: {error:?} ({error}){}{} on vector {:#x}",
+                    if step.is_empty() { "" } else { " at " },
+                    step,
+                    registration.vector(),
+                ));
                 Err(EOPNOTSUPP)
             }
             Ok(retired) => {
-                // GPU has no original endpoint/entry delivery factory or
-                // custody transfer yet. Do not return completed free_irq from
-                // a future partial source implementation; keep typed owners.
+                // The action is closed: the function sends no message, the
+                // vector drained and Linux's work for it joined
+                // (`MsiSource::quiesce`, `synchronize`), so Linux may free
+                // it. The retired owners stay with the line, which no later
+                // request routes again (`irq_enable` refuses it).
                 line.retired = Some(retired);
-                Err(EOPNOTSUPP)
+                Ok(())
             }
         }
     }
@@ -1065,6 +1403,9 @@ pub(super) struct Claimed {
     /// Whether this GPU may be the one showing the firmware's screen.
     #[cfg_attr(not(feature = "nvk"), allow(dead_code))]
     shows_screen: bool,
+    /// The firmware's picture this claim holds until its driver's probe
+    /// tells whether it ended ([`RetiredScreen`]).
+    screen: RetiredScreen,
     device: Device,
     firmware: PciFirmware,
     /// The words of Linux's command line its driver needs for it.
@@ -1074,6 +1415,12 @@ pub(super) struct Claimed {
     placement: Placement,
     bars: Vec<Range<u64>>,
     name: String,
+    /// Its market name, or its maker and IDs.
+    market: String,
+    /// Its probe waits for the first turn's: it may only show the frames
+    /// another GPU draws ([`stela_drivers::gpu::selection::Choice::Later`]).
+    #[cfg_attr(not(feature = "nvk"), allow(dead_code))]
+    later: bool,
     #[cfg_attr(not(feature = "nvk"), allow(dead_code, reason = "read to open Metal"))]
     stack: &'static GpuStack,
     /// Whether it is integrated as its kernel driver's table says before the
@@ -1116,8 +1463,14 @@ fn claim(
         return Err(ServiceError::Refused("the GPU's original identity changed"));
     }
     let translated = services.dma_translated(address);
-    gpu::cold::check_candidate(function, timer.as_ref(), translated, bus_reset)
-        .map_err(|error| cold_refusal(address, error))?;
+    gpu::cold::check_candidate(
+        function,
+        timer.as_ref(),
+        translated,
+        bus_reset,
+        stack.kernel.resets_itself,
+    )
+    .map_err(|error| cold_refusal(address, error))?;
     let owns_screen = match gop {
         ScreenOwner::Function(source) if source.address == address => {
             source.bar.words().try_for_each(|(offset, expected)| {
@@ -1163,12 +1516,9 @@ fn claim(
             "a firmware framebuffer writer is still active",
         ));
     }
-    // A refusal from here until the GPU is sealed for its reset leaves what
-    // it scans out as it was, so the firmware's screen is given back.
-    let screen = RetiredScreen {
-        address,
-        retired: owns_screen,
-    };
+    // A refusal from here until the GPU is reset leaves what it scans out
+    // as it was, so the firmware's screen is given back.
+    let mut screen = RetiredScreen::hold(address, owns_screen);
     let mut placement = Placement {
         bus: address.bus,
         devfn: address.device << 3 | address.function,
@@ -1176,12 +1526,12 @@ fn claim(
         // A mapping past the driver's mask is refused
         // (`function::Mappings`), not truncated.
         dma_limit: stack.kernel.dma_limit(adapter),
-        rom: platform_rom(adapter),
+        rom: platform_rom(adapter, &stack.kernel),
         ..Placement::default()
     };
     let (mut bars, mut resources) = (Vec::new(), ManuallyDrop::new(Vec::new()));
     let function_bars = function.bars().map_err(ServiceError::Config)?;
-    let register_bar = stack.kernel.registers;
+    let register_bar = (stack.kernel.registers)(adapter);
     if let Err(why) = gpu::cold::register_bar(function_bars[register_bar], PAGE) {
         output::arguments(format_args!(
             "GPU {address} register BAR refused: {why:?} BAR{register_bar}={:?}\n",
@@ -1268,7 +1618,7 @@ fn claim(
             0,
             PAGE as usize,
             CacheAttribute::Uncached,
-            Protection::ReadOnly,
+            before.register_page,
         )
         .map_err(ServiceError::Mapping)?;
     let identified = (before.identify)(
@@ -1278,6 +1628,7 @@ fn claim(
             isa_bridges,
             function,
             registers: &registers,
+            register_bar: &resources[registers_at],
         },
         catalog,
     )?;
@@ -1303,8 +1654,16 @@ fn claim(
         // its private domain is the one the cold attempt binds.
         cold = unsafe { cold.translated() };
     }
-    // The seal and the reset below end the firmware's picture on this GPU.
-    screen.spend();
+    if stack.kernel.resets_itself {
+        // SAFETY: this stack's driver takes the GPU from the firmware at its
+        // probe, resetting it where a previous driver left it running.
+        cold = unsafe { cold.driver_resets() };
+    } else {
+        // The reset below ends the firmware's picture on this GPU. A driver
+        // that resets the GPU itself keeps it until a step of its probe ends
+        // it, which the probe's result tells.
+        screen.end(None);
+    }
     let ready = cold
         .quiesce_and_bind()
         .map_err(|failure| cold_refusal(address, failure.error))?;
@@ -1318,21 +1677,23 @@ fn claim(
         .map(|(index, region)| (index, region.size))
         .collect();
     let sizes = stela_boot_core::gpu_status::bar_sizes(&sizes);
-    // A driver that resets the GPU itself has not yet: the BARs are firmware's.
-    let reset = matches!(
-        ready.reset(),
-        Some(gpu::cold::Reset::SecondaryBus | gpu::cold::Reset::Function(_))
-    );
+    // Only a reset of the boot's restores the BARs' firmware sizes.
+    let reset = ready.reset().is_some_and(gpu::cold::Reset::by_claim);
+    if reset {
+        // It ended the firmware's picture too, also on a GPU whose driver
+        // would have reset it at its probe: a function-local reset comes
+        // first wherever the GPU has one.
+        screen.end(None);
+    }
     match ready.reset() {
         None => output::arguments(format_args!(
             "GPU {address}: no function-local reset; started as firmware left it, DMA translated; {sizes}\n"
         )),
+        Some(gpu::cold::Reset::Driver) => output::arguments(format_args!(
+            "GPU {address}: no function-local reset; its driver takes it from the firmware at its probe, with bus mastering off until then; kept {sizes}\n"
+        )),
         Some(gpu::cold::Reset::SecondaryBus) => output::arguments(format_args!(
             "GPU {address}: no function-local reset; reset through its bridge's secondary bus; kept {sizes}\n"
-        )),
-        Some(gpu::cold::Reset::Driver) => output::arguments(format_args!(
-            "GPU {address}: no reset at claim; {} resets it itself; {sizes}\n",
-            stack.kernel.driver
         )),
         Some(gpu::cold::Reset::Function(method)) => {
             let name = match method {
@@ -1353,6 +1714,15 @@ fn claim(
     let mut function = ManuallyDrop::new(bound.requester.into_function());
     if reset {
         resized_bars(address, &function, &mut placement, &mut bars);
+    }
+    // After the reset, which clears what a ROM BAR held; only for a driver
+    // that reads its video BIOS through it.
+    if stack.kernel.reads_rom
+        && let Some((region, resource)) = expansion_rom(services, &mut function)
+    {
+        placement.rom_bar = region;
+        bars.push(region.start..region.start + region.size.max(PAGE));
+        resources.push(resource);
     }
     let mut views = ManuallyDrop::new(views);
     views
@@ -1408,6 +1778,7 @@ fn claim(
         .map_err(ServiceError::Config)?;
     Ok(Claimed {
         shows_screen: owns_screen,
+        screen,
         device: Device {
             config: SharedConfig(Rc::new(RefCell::new(ManuallyDrop::into_inner(function)))),
             msi,
@@ -1421,6 +1792,8 @@ fn claim(
         placement,
         bars,
         name: format!("{address}"),
+        market: adapter.name(),
+        later: false,
         stack,
         #[cfg(feature = "nvk")]
         integrated: stack.kernel.table_integrated(adapter),
@@ -1432,32 +1805,171 @@ fn claim(
     })
 }
 
-/// The firmware's screen a claim retired before it sized the GPU's BARs. A
-/// claim that stops before the GPU's views are sealed for its reset changed
-/// nothing the GPU scans out, so the screen is given back: the boot's text
-/// and, when another GPU draws, the guest's copied frames show there again.
+/// The firmware's picture while GPU claims hold it
+/// ([`stela_boot_core::firmware_picture`]).
+static FIRMWARE_PICTURE: stela_boot_core::firmware_picture::Record =
+    stela_boot_core::firmware_picture::Record::new();
+
+/// The longest a claim's step waits for [`FIRMWARE_PICTURE`], which any
+/// other step holds for a few instructions.
+const PICTURE_WAIT_MS: u64 = 50;
+
+/// Runs `f` on the record of the firmware's picture for the claim of the
+/// GPU at `address` at its `step`, waiting [`PICTURE_WAIT_MS`] at most. A
+/// wait that gives up leaves the picture taken as ended for the rest of the
+/// boot, said in one line.
+fn with_picture<R>(
+    address: stela_drivers::bus::pci::Address,
+    step: &str,
+    f: impl FnOnce(&mut stela_boot_core::firmware_picture::Held) -> R,
+) -> Option<R> {
+    use stela_boot_core::firmware_picture::Waited;
+    let limit = crate::firmware::tsc_hz() / 1000 * PICTURE_WAIT_MS;
+    match FIRMWARE_PICTURE.with_within(host::rdtsc, limit, f) {
+        Waited::Done(result) => Some(result),
+        Waited::GaveUp { first } => {
+            if first {
+                output::arguments(format_args!(
+                    "GPU {address}: the record of the firmware's picture stayed taken for \
+                     {PICTURE_WAIT_MS} ms at its claim's {step}; the picture is taken as ended \
+                     for the rest of the boot, so neither the boot's text nor a stop's reason \
+                     is drawn on it again\n"
+                ));
+            }
+            None
+        }
+    }
+}
+
+/// The firmware's screen a claim retired before it sized the GPU's BARs.
+/// The picture lasts until a step ends it: the claim's reset, or a step of
+/// the driver's probe that resets the GPU or starts its display engine
+/// (`stela_linux::function::screen_ended`); a driver bound to the GPU drives
+/// that screen from then on. A claim that lets go with none of those
+/// changed nothing the GPU scans out, so the screen is given back: the
+/// boot's text and, when another GPU draws, the guest's copied frames show
+/// there again.
 struct RetiredScreen {
     address: stela_drivers::bus::pci::Address,
     retired: bool,
 }
 
 impl RetiredScreen {
-    /// The claim goes on to seal and reset the GPU, which ends its picture.
-    fn spend(mut self) {
-        self.retired = false;
+    /// The claim of the GPU at `address`, which retired the firmware's
+    /// screen when `retired`.
+    fn hold(address: stela_drivers::bus::pci::Address, retired: bool) -> Self {
+        if retired {
+            let devfn = address.device << 3 | address.function;
+            with_picture(address, "hold", |held| held.hold(address.bus, devfn));
+        }
+        Self { address, retired }
+    }
+
+    /// The picture ended: the claim resets the GPU (`None`), or the
+    /// driver's probe ended it with this step or bound the GPU.
+    fn end(&mut self, step: Option<&str>) {
+        if !core::mem::take(&mut self.retired) {
+            return;
+        }
+        let devfn = self.address.device << 3 | self.address.function;
+        with_picture(self.address, "end", |held| {
+            held.end(self.address.bus, devfn)
+        });
+        if let Some(step) = step {
+            output::arguments(format_args!(
+                "GPU {}: the firmware's picture on it ended with its driver's {step}\n",
+                self.address
+            ));
+        }
+    }
+
+    /// The claim lets go without ending the picture.
+    fn let_go(&mut self) {
+        if !core::mem::take(&mut self.retired) {
+            return;
+        }
+        let devfn = self.address.device << 3 | self.address.function;
+        let back = with_picture(self.address, "release", |held| {
+            held.release(self.address.bus, devfn)
+        })
+        .is_some_and(|back| back && !FIRMWARE_PICTURE.lost());
+        if back && crate::console::restore_firmware() {
+            output::arguments(format_args!(
+                "GPU {}: the firmware's picture stays on its screen, as nothing reset the GPU \
+                 or started its display before its claim ended\n",
+                self.address
+            ));
+        }
+    }
+
+    /// What became of the picture once the driver's probe returned without
+    /// binding the GPU: the step that ended it is named, and a picture no
+    /// step ended is the boot's again.
+    fn after_failed_probe(
+        &mut self,
+        shows_screen: bool,
+    ) -> stela_boot_core::gpu_status::Picture<'static> {
+        use stela_boot_core::gpu_status::Picture;
+        if !shows_screen {
+            return Picture::Elsewhere;
+        }
+        if !self.retired {
+            return Picture::ResetForClaim;
+        }
+        let devfn = self.address.device << 3 | self.address.function;
+        match stela_linux::function::screen_ended(self.address.bus, devfn)
+            .and_then(|step| step.to_str().ok())
+        {
+            Some(step) => {
+                self.end(Some(step));
+                Picture::EndedBy(step)
+            }
+            None => {
+                self.let_go();
+                Picture::Kept
+            }
+        }
     }
 }
 
 impl Drop for RetiredScreen {
     fn drop(&mut self) {
-        if self.retired && crate::console::restore_firmware() {
-            output::arguments(format_args!(
-                "GPU {}: the firmware's picture stays on its screen, as the claim stopped \
-                 before the GPU was reset\n",
-                self.address
-            ));
-        }
+        self.let_go();
     }
+}
+
+/// At a stop: give the firmware's screen back to the stop's reason when GPU
+/// claims hold it and no step ended its picture, as a driver's probe that
+/// stops the boot before it reset the GPU or started its display.
+pub(crate) fn picture_at_stop() {
+    let shows = FIRMWARE_PICTURE.try_with(|held| {
+        held.shows_at_stop(|bus, devfn| stela_linux::function::screen_ended(bus, devfn).is_some())
+    });
+    if shows == Some(true) && !FIRMWARE_PICTURE.lost() && crate::console::restore_firmware() {
+        output::arguments(format_args!(
+            "GPU: the firmware's picture still shows, so the stop's reason is drawn on it\n"
+        ));
+    }
+}
+
+/// The ports probe found above the GPU at `address`, nearest first, as
+/// Linux's PCI code keeps them: its driver reads the link its slot gives it
+/// from them, as amdgpu does to set its PCIe speeds.
+fn upstream_ports(
+    ports: &stela_drivers::probe::GpuPorts,
+    address: stela_drivers::bus::pci::Address,
+) -> Vec<function::Port> {
+    ports
+        .iter()
+        .find(|(found, _)| *found == address)
+        .map_or(&[][..], |(_, ports)| ports)
+        .iter()
+        .map(|port| function::Port {
+            bus: port.address.bus.into(),
+            devfn: (port.address.device << 3 | port.address.function).into(),
+            config: port.config,
+        })
+        .collect()
 }
 
 /// After a reset, which puts each Resizable BAR back at the size firmware
@@ -1529,6 +2041,11 @@ fn cold_refusal(
 /// (`stela_boot_core::gpu_status`).
 pub(super) struct Refused {
     pub(super) vendor: gpu::Vendor,
+    /// Its market name, or its maker and IDs.
+    pub(super) name: String,
+    /// Its stack draws, so it would have drawn macOS.
+    #[cfg_attr(not(feature = "nvk"), allow(dead_code))]
+    pub(super) draws: bool,
     pub(super) address: String,
     pub(super) device: u16,
     pub(super) reason: stela_boot_core::gpu_status::Reason,
@@ -1536,42 +2053,43 @@ pub(super) struct Refused {
     pub(super) why: String,
 }
 
-/// Claim every adapter Stela has a driver stack for ([`GpuStack::select`]),
-/// each reported if it cannot be, and the ones refused. In a foreground
-/// continuation, with probe finished.
+/// Claim the adapters [`selection::select`] starts, each reported if it
+/// cannot be, and the ones refused. Every display controller found is logged
+/// once with its name, kind and what was chosen for it, and why. In a
+/// foreground continuation, with probe finished.
+///
+/// [`selection::select`]: stela_drivers::gpu::selection::select
 pub(super) fn claim_all(
     services: &dyn NativeServices,
     adapters: &[gpu::Adapter],
     isa_bridges: &[stela_drivers::probe::IsaBridge],
+    ports: &stela_drivers::probe::GpuPorts,
     gop: Result<crate::pci_io::ScreenOwner, String>,
     catalog: Option<&Arc<Catalog>>,
     port_above: &dyn Fn(stela_drivers::bus::pci::Address) -> Option<link::Port>,
 ) -> (Vec<Claimed>, Vec<Refused>) {
     use stela_boot_core::gpu_status::Reason;
+    use stela_drivers::gpu::selection::{self, Choice, Found};
     let refused_as = |adapter: &gpu::Adapter, reason, why: &dyn core::fmt::Display| Refused {
         vendor: adapter.vendor,
+        name: adapter.name(),
+        draws: GpuStack::select(adapter).is_ok_and(GpuStack::draws),
         address: format!("{}", adapter.address),
         device: adapter.device,
         reason,
         why: format!("{why}"),
     };
-    let mut driven = Vec::new();
-    for adapter in adapters {
-        match GpuStack::select(adapter) {
-            Ok(stack) => driven.push((stack, adapter)),
-            Err(reason) => output::arguments(format_args!(
-                "GPU {} vendor={:?} device={:04x} unused: {reason}\n",
-                adapter.address, adapter.vendor, adapter.device,
-            )),
-        }
-    }
-    // Drawing discrete GPUs come first, then drawing integrated ones, then
-    // display-only ones, each in the firmware's order, so the GPUs Metal
-    // prefers have the first DRM minors whatever else the PC holds.
-    driven.sort_by_key(|(stack, adapter)| stack.claim_order(adapter));
+    let stacks: Vec<_> = adapters.iter().map(GpuStack::select).collect();
+    let driven = || {
+        adapters
+            .iter()
+            .zip(&stacks)
+            .filter(|(_, stack)| stack.is_ok())
+            .map(|(adapter, _)| adapter)
+    };
     if !cfg!(feature = "nvk") {
         let mut refused = Vec::new();
-        for (_, adapter) in driven {
+        for adapter in driven() {
             let why = "this image has no GPU driver: build it with `cargo xtask boot build`";
             output::arguments(format_args!(
                 "GPU {} left with firmware: {why}\n",
@@ -1581,32 +2099,39 @@ pub(super) fn claim_all(
         }
         return (Vec::new(), refused);
     }
-    let mut claimed = Vec::new();
+    let mut claimed: Vec<Claimed> = Vec::new();
     let mut refused = Vec::new();
     let source = match gop {
         Ok(source) => source,
         Err(why) => {
-            for (_, adapter) in driven {
+            for adapter in driven() {
                 output::arguments(format_args!("GPU {} refused: {why}\n", adapter.address));
                 refused.push(refused_as(adapter, Reason::Other, &why));
             }
             return (claimed, refused);
         }
     };
-    // The claimed GPUs that draw, each with how it counts as integrated.
-    let mut drawing: Vec<(String, bool)> = Vec::new();
-    for (stack, adapter) in driven {
-        let integrated = stack.kernel.table_integrated(adapter);
-        if let Some(drawer) = shows_frames_only(&drawing, stack.draws(), integrated)
-            && !may_show_screen(source, adapter.address)
-        {
-            output::arguments(format_args!(
-                "GPU {} left with firmware: it would only show the frames GPU {drawer} draws, \
-                 and the firmware's picture is not on it, so no display needs it\n",
-                adapter.address
-            ));
-            continue;
-        }
+    // Each GPU's kind as the memory plan took it, so the selection here and
+    // the plan's agree.
+    let planned = planned_census();
+    let found: Vec<Found> = adapters
+        .iter()
+        .zip(&stacks)
+        .map(|(adapter, stack)| Found {
+            stack: stack.map(|stack| {
+                selection::driven(
+                    stack,
+                    adapter,
+                    planned.and_then(|planned| planned.kind(adapter.address)),
+                )
+            }),
+            firmware_screen: may_show_screen(source, adapter.address),
+        })
+        .collect();
+    let chosen = selection::select(&found, |index| {
+        let (adapter, Ok(stack)) = (&adapters[index], stacks[index]) else {
+            return false;
+        };
         let result = catalog
             .ok_or(ServiceError::Refused("no approved GPU firmware catalogue"))
             .and_then(|catalog| {
@@ -1621,14 +2146,11 @@ pub(super) fn claim_all(
                 )
             });
         match result {
-            Ok(function) => {
-                if stack.draws() {
-                    drawing.push((
-                        function.name.clone(),
-                        stela_drivers::gpu::stack::drawing_kind(integrated),
-                    ));
-                }
+            Ok(mut function) => {
+                function.market = adapter.name();
+                function.placement.upstream = upstream_ports(ports, adapter.address);
                 claimed.push(function);
+                true
             }
             Err(error) => {
                 output::arguments(format_args!("GPU {} refused: {error:?}\n", adapter.address));
@@ -1641,23 +2163,75 @@ pub(super) fn claim_all(
                     _ => Reason::Other,
                 };
                 refused.push(refused_as(adapter, reason, &error));
+                false
             }
         }
+    });
+    report_selection(adapters, &found, &chosen);
+    if let Some(planned) = planned {
+        let addresses: Vec<_> = adapters.iter().map(|adapter| adapter.address).collect();
+        for index in selection::unplanned(planned, &addresses, &chosen) {
+            output::arguments(format_args!(
+                "GPU MEMORY {} starts, which the memory plan did not see (its port was powered \
+                 on after the firmware's exit): the plan, made as {}, stands for this boot{}\n",
+                adapters[index].address,
+                planned.memory.describe(),
+                match planned.memory {
+                    selection::Memory::Shared => format!(
+                        ", so the integrated GPU's share of {}M is kept from the guest while \
+                         this GPU may draw",
+                        crate::native_memory::gpu_share() >> 20
+                    ),
+                    _ => String::new(),
+                }
+            ));
+        }
+    }
+    for (function, &index) in claimed.iter_mut().zip(&chosen.claimed) {
+        function.later = matches!(chosen.choices[index], Choice::Later { .. });
     }
     (claimed, refused)
 }
 
-/// The claimed drawing GPU whose frames a GPU surely would only show
-/// ([`stela_drivers::gpu::stack::only_shows_frames_of`]). `drawing` holds
-/// each claimed drawing GPU's name and how it counts as integrated.
-fn shows_frames_only(
-    drawing: &[(String, bool)],
-    draws: bool,
-    integrated: Option<bool>,
-) -> Option<&str> {
-    let kinds: Vec<bool> = drawing.iter().map(|(_, integrated)| *integrated).collect();
-    stela_drivers::gpu::stack::only_shows_frames_of(&kinds, draws, integrated)
-        .map(|index| drawing[index].0.as_str())
+/// One line for each display controller found: its address, IDs, name and
+/// kind, and what [`selection::select`] chose for it; then the order the
+/// started ones were claimed in, which the display and the Metal device
+/// follow.
+///
+/// [`selection::select`]: stela_drivers::gpu::selection::select
+fn report_selection(
+    adapters: &[gpu::Adapter],
+    found: &[stela_drivers::gpu::selection::Found],
+    chosen: &stela_drivers::gpu::selection::Selection,
+) {
+    let named = |index: usize| {
+        let adapter = &adapters[index];
+        format!("{} at {}", adapter.name(), adapter.address)
+    };
+    for (index, (adapter, found)) in adapters.iter().zip(found).enumerate() {
+        let kind = match found.stack {
+            Ok(driven) => format!("{}; ", driven.describe()),
+            Err(_) => String::new(),
+        };
+        output::arguments(format_args!(
+            "GPU SELECT {} {:04x}:{:04x} rev {:02x} {}: {kind}{}\n",
+            adapter.address,
+            adapter.vendor.pci_id(),
+            adapter.device,
+            adapter.revision,
+            adapter.name(),
+            chosen.choices[index].describe(&named),
+        ));
+    }
+    if !chosen.claimed.is_empty() {
+        let order: Vec<String> = chosen.claimed.iter().map(|&index| named(index)).collect();
+        output::arguments(format_args!(
+            "GPU SELECT started in this order: {}. A discrete GPU that draws gives the Metal \
+             device before an integrated one, and the next one does where it fails; the \
+             display is the first of them with a connected display, else the firmware's screen\n",
+            order.join(", ")
+        ));
+    }
 }
 
 /// Whether the firmware's picture may be on the function at `address`, as
@@ -1683,6 +2257,8 @@ fn may_show_screen(
 #[cfg(feature = "nvk")]
 struct Bound {
     name: String,
+    /// Its market name, or its maker and IDs.
+    market: String,
     /// Whether it may be the GPU that showed the firmware's screen, when the
     /// screen's function is unknown.
     shows_screen: bool,
@@ -1709,16 +2285,23 @@ struct Start {
 /// the functions a probe searches for, each once.
 struct Setup {
     command_line: String,
+    /// Words no parameter of the image takes, which Linux would refuse and
+    /// fail its whole start on: each is named once and left out.
+    left_out: Vec<String>,
     searched: Vec<stela_linux::function::Identity>,
 }
 
 impl Setup {
     fn of(claimed: &[Claimed]) -> Self {
-        let command_line = claimed
+        let mut words: Vec<String> = claimed
             .iter()
-            .filter_map(|claimed| claimed.parameters.as_deref())
-            .collect::<Vec<_>>()
-            .join(" ");
+            .filter_map(|claimed| claimed.parameters.clone())
+            .collect();
+        words.extend(gpu_page_parameter(
+            crate::native_memory::gpu_share() / 4096,
+            crate::native_memory::gpu_page_limit(),
+        ));
+        let (command_line, left_out) = gpu::command_line::compose(words);
         let mut searched: Vec<stela_linux::function::Identity> = Vec::new();
         for identity in claimed.iter().flat_map(|claimed| &claimed.searched) {
             if !searched
@@ -1730,7 +2313,54 @@ impl Setup {
         }
         Self {
             command_line,
+            left_out,
             searched,
+        }
+    }
+}
+
+/// TTM's limit for the pages Linux may hold (`Handoff::gpu_pages`, `pages`
+/// pages): for an integrated GPU's share (`share` pages, nonzero) twice it,
+/// which lets its driver place the whole share in system memory and keeps
+/// TTM from swapping to shmem ([`gpu::command_line::page_limit`]); else the
+/// bound itself, the page catalog's limit, so a discrete GPU's GTT and its
+/// evictions from VRAM are the pages the heap can give
+/// ([`gpu::command_line::bound`]). Nothing where the loader set no bound.
+fn gpu_page_parameter(share: u64, pages: Option<usize>) -> Option<String> {
+    let pages = pages?;
+    Some(match usize::try_from(share) {
+        Ok(share) if share != 0 => gpu::command_line::page_limit(share),
+        _ => gpu::command_line::bound(pages),
+    })
+}
+
+/// A claimed GPU no driver bound.
+struct Unbound {
+    name: String,
+    /// Its market name, or its maker and IDs.
+    market: String,
+    driver: &'static str,
+    /// What became of the firmware's picture on it.
+    picture: stela_boot_core::gpu_status::Picture<'static>,
+    /// Its stack draws.
+    #[cfg_attr(not(feature = "nvk"), allow(dead_code))]
+    draws: bool,
+}
+
+impl Unbound {
+    /// A GPU whose probe never returned: a picture on it stays held.
+    fn of(claimed: &Claimed) -> Self {
+        use stela_boot_core::gpu_status::Picture;
+        Self {
+            name: claimed.name.clone(),
+            market: claimed.market.clone(),
+            driver: claimed.stack.kernel.driver,
+            picture: match (claimed.shows_screen, claimed.screen.retired) {
+                (false, _) => Picture::Elsewhere,
+                (true, false) => Picture::ResetForClaim,
+                (true, true) => Picture::Held,
+            },
+            draws: claimed.stack.draws(),
         }
     }
 }
@@ -1738,12 +2368,11 @@ impl Setup {
 struct Started {
     _attached: Vec<Attached<Device>>,
     _searched: Vec<stela_linux::function::Published>,
-    /// The claimed GPUs no driver bound: each one's address, the driver,
-    /// and whether the firmware's picture was on it.
-    unbound: Vec<(String, &'static str, bool)>,
+    /// The claimed GPUs no driver bound.
+    unbound: Vec<Unbound>,
     #[cfg(feature = "nvk")]
     bound: Vec<Bound>,
-    result: Result<(), Errno>,
+    result: Result<(), gpu::stack::StartError>,
 }
 
 // SAFETY: the original managed runtime enters the canonical owner on the
@@ -1770,6 +2399,12 @@ fn start(kernel: &LinuxKernel, claimed: Vec<Claimed>, setup: Option<Setup>) -> S
         result: Ok(()),
     };
     if let Some(setup) = setup {
+        for word in &setup.left_out {
+            output::arguments(format_args!(
+                "GPU: no driver in this image declares the parameter \"{word}\" sets; it is \
+                 left off Linux's command line\n"
+            ));
+        }
         if !setup.command_line.is_empty() {
             output::arguments(format_args!(
                 "GPU: Linux starts with \"{}\"\n",
@@ -1779,6 +2414,11 @@ fn start(kernel: &LinuxKernel, claimed: Vec<Claimed>, setup: Option<Setup>) -> S
         // SAFETY: entered, on a task.
         job.result = unsafe { gpu::stack::start_kernel(&setup.command_line) };
         if job.result.is_err() {
+            // No driver probed them, so a picture they hold stays.
+            let mut claimed = claimed;
+            for claimed in &mut claimed {
+                claimed.screen.let_go();
+            }
             // No source-specific device return was acknowledged.
             core::mem::forget(claimed);
             return job;
@@ -1800,7 +2440,7 @@ fn start(kernel: &LinuxKernel, claimed: Vec<Claimed>, setup: Option<Setup>) -> S
             }
         }
     }
-    for claimed in claimed {
+    for mut claimed in claimed {
         let authority = {
             let mut function = claimed.device.config.0.borrow_mut();
             // SAFETY: the firmware keys came from the real chipset read on the
@@ -1839,9 +2479,12 @@ fn start(kernel: &LinuxKernel, claimed: Vec<Claimed>, setup: Option<Setup>) -> S
                         "GPU {}: {} bound it\n",
                         claimed.name, claimed.stack.kernel.driver
                     ));
+                    // Its driver drives what the screen on it shows.
+                    claimed.screen.end(None);
                     #[cfg(feature = "nvk")]
                     job.bound.push(Bound {
                         name: claimed.name,
+                        market: claimed.market,
                         shows_screen: claimed.shows_screen,
                         stack: claimed.stack,
                         integrated: claimed.integrated,
@@ -1850,31 +2493,42 @@ fn start(kernel: &LinuxKernel, claimed: Vec<Claimed>, setup: Option<Setup>) -> S
                         port: claimed.port,
                     });
                 } else {
-                    // The claim reset the function, so the firmware's
-                    // picture on its outputs is gone and nothing draws there.
+                    use stela_boot_core::gpu_status::Picture;
+                    let picture = claimed.screen.after_failed_probe(claimed.shows_screen);
                     output::arguments(format_args!(
                         "GPU {}: {} did not bind it; Linux's lines above say why.{}\n",
                         claimed.name,
                         claimed.stack.kernel.driver,
-                        if claimed.shows_screen {
-                            " The firmware's picture was on this GPU and ended when it was \
-                             reset for the claim, so a display wired to it stays dark"
-                        } else {
-                            ""
+                        match picture {
+                            Picture::Elsewhere | Picture::Held => "",
+                            Picture::Kept =>
+                                " The firmware's picture was on this GPU and stays, as the \
+                                 driver stopped before it reset the GPU or started its display",
+                            Picture::ResetForClaim =>
+                                " The firmware's picture was on this GPU and ended when it was \
+                                 reset for the claim, so a display wired to it stays dark",
+                            Picture::EndedBy(_) =>
+                                " The firmware's picture was on this GPU and its driver ended \
+                                 it, so a display wired to it stays dark",
                         }
                     ));
-                    job.unbound.push((
-                        claimed.name,
-                        claimed.stack.kernel.driver,
-                        claimed.shows_screen,
-                    ));
+                    job.unbound.push(Unbound {
+                        name: claimed.name,
+                        market: claimed.market,
+                        driver: claimed.stack.kernel.driver,
+                        picture,
+                        draws: claimed.stack.draws(),
+                    });
                 }
                 job._attached.push(attached);
             }
-            Err(error) => output::arguments(format_args!(
-                "GPU {} presentation refused: {:?}\n",
-                claimed.name, error.error
-            )),
+            Err(error) => {
+                output::arguments(format_args!(
+                    "GPU {} presentation refused: {:?}\n",
+                    claimed.name, error.error
+                ));
+                claimed.screen.after_failed_probe(claimed.shows_screen);
+            }
         }
     }
     job
@@ -1903,9 +2557,10 @@ struct Installed {
     libc_clock: client::LibcClock,
     #[cfg(feature = "nvk")]
     heap_bytes: u64,
-    /// Clients' mappings, by address. For tasks.
+    /// Clients' mappings, by address, with the faults running in each. For
+    /// tasks; no borrow lasts across a call into Linux, which may sleep.
     #[cfg(feature = "nvk")]
-    mappings: RefCell<BTreeMap<u64, client::ClientMap>>,
+    mappings: RefCell<stela_boot_core::client_fault::Mappings<stela_linux::client::Mapping>>,
     /// Mesa's running threads, by the bottom of their stacks. Only Linux
     /// entries, under the host drivers' lock, read and change it.
     #[cfg(feature = "nvk")]
@@ -1930,6 +2585,20 @@ impl Installed {
 }
 
 static INSTALLED: AtomicPtr<Installed> = AtomicPtr::new(ptr::null_mut());
+
+/// Whether a bound GPU's kernel driver watches for its own resets
+/// ([`GpuStack`]'s `kernel.reset`, amdgpu's): a reset it makes holds back
+/// every later close of its files, so a step that waits on one may never
+/// return.
+#[cfg(feature = "nvk")]
+pub(super) fn bound_gpu_may_hang() -> bool {
+    installed().is_some_and(|gpu| {
+        gpu.start
+            .bound
+            .iter()
+            .any(|bound| bound.stack.kernel.reset.is_some())
+    })
+}
 
 fn installed() -> Option<&'static Installed> {
     // SAFETY: a published environment is leaked, so it lives for the boot.
@@ -1982,6 +2651,89 @@ pub(super) fn ident() -> String {
     String::from("no GPU driver in this build")
 }
 
+/// The result of the boot screen's GPU step once the GPUs bound: the name
+/// of the GPU that is to draw macOS ([`gate::metal_choice`]), with the
+/// drawing GPUs among `refused` and those no driver bound, in whose place it
+/// draws, and then a line for each other bound GPU, why it does not draw.
+pub(super) fn started(
+    #[cfg_attr(not(feature = "nvk"), allow(unused_variables))] refused: &[Refused],
+) -> (String, Vec<String>) {
+    #[cfg(feature = "nvk")]
+    use stela_boot_core::gpu_status;
+    #[cfg(feature = "nvk")]
+    if let Some(gpu) = installed() {
+        let bound = &gpu.start.bound;
+        let chosen = gate::metal_choice(bound, None);
+        let drawer = chosen
+            .serve
+            .first()
+            .map(|&index| bound[index].market.as_str());
+        let failed: Vec<String> = refused
+            .iter()
+            .filter(|gpu| gpu.draws)
+            .map(|gpu| gpu.name.clone())
+            .chain(
+                gpu.start
+                    .unbound
+                    .iter()
+                    .filter(|gpu| gpu.draws)
+                    .map(|gpu| gpu.market.clone()),
+            )
+            .collect();
+        let result = gpu_status::started(
+            drawer,
+            &failed,
+            bound.first().map(|gpu| gpu.market.as_str()),
+        );
+        // Without a GPU that draws, the first one is the step's own.
+        let others = bound
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| {
+                !chosen.serve.contains(&index) && (drawer.is_some() || index != 0)
+            })
+            .map(|(_, gpu)| gpu_status::shows_only(&gpu.market, drawer))
+            .collect();
+        return (result, others);
+    }
+    (String::from("started"), Vec::new())
+}
+
+/// The name of the GPU that draws macOS: the one the first Metal service
+/// runs on, else the one chosen for it, else the first GPU that started.
+/// For the boot log's GPU summary and the screen's lines.
+#[cfg(feature = "nvk")]
+pub(super) fn drawing_name() -> Option<&'static str> {
+    let bound = &installed()?.start.bound;
+    let index = gate::served_gpu(0)
+        .or_else(|| {
+            gate::metal_choice(bound, display::taken_index())
+                .serve
+                .first()
+                .copied()
+        })
+        .unwrap_or(0);
+    market_name(index)
+}
+
+/// Without GPU drivers no GPU draws.
+#[cfg(not(feature = "nvk"))]
+pub(super) fn drawing_name() -> Option<&'static str> {
+    None
+}
+
+/// The market name of the bound GPU at `index` (the claims' order, which
+/// DRM minors and [`gate::served_gpu`] use), or its maker and IDs where the
+/// table has no name.
+#[cfg(feature = "nvk")]
+pub(super) fn market_name(index: usize) -> Option<&'static str> {
+    installed()?
+        .start
+        .bound
+        .get(index)
+        .map(|gpu| gpu.market.as_str())
+}
+
 /// Why this boot gives macOS no Metal device, if it does not. WindowServer
 /// aborts without one and watchdogd
 /// then panics the system, so a boot of macOS stops here instead.
@@ -2003,6 +2755,39 @@ pub(super) fn no_metal_device() -> Option<&'static str> {
     });
     #[cfg(not(feature = "nvk"))]
     Some("this stela.efi was built without GPU drivers (the `nvk` feature)")
+}
+
+/// The GPU check (`--gpu-check`), once the GPUs have started: a line for
+/// each GPU a driver bound, then the verdict, and the boot stops. A Metal
+/// device passes; a GPU that only shows a picture stops with its own code,
+/// as the first step of a port that has a kernel driver and no Vulkan
+/// driver yet; no GPU started fails, naming why.
+#[cfg(feature = "diagnostics")]
+pub(super) fn check() -> ! {
+    #[cfg(feature = "nvk")]
+    let bound = installed().map_or(&[][..], |gpu| gpu.start.bound.as_slice());
+    #[cfg(feature = "nvk")]
+    for gpu in bound {
+        output::arguments(format_args!(
+            "GPU CHECK bound {} driver={} vulkan={}\n",
+            gpu.name,
+            gpu.stack.kernel.driver,
+            if gpu.stack.draws() { "yes" } else { "no" }
+        ));
+    }
+    #[cfg(not(feature = "nvk"))]
+    let bound: &[()] = &[];
+    match no_metal_device() {
+        None => {
+            output::arguments(format_args!("GPU CHECK passed: a Metal device opened\n"));
+            output::terminate(0x10)
+        }
+        Some(reason) if !bound.is_empty() => {
+            output::arguments(format_args!("GPU CHECK no Metal device: {reason}\n"));
+            output::terminate(0x11)
+        }
+        Some(reason) => output::fatal(format_args!("the GPU check failed: {reason}")),
+    }
 }
 
 /// The kexts a boot that gives the GPUs to nouveau links into its system.
@@ -2036,7 +2821,42 @@ pub(super) fn serve(
         };
         display::take(screen.unwrap_or((0, 0)), shown, size);
         gate::open_service();
+        report_drawer();
     }
+}
+
+/// When the GPU chosen to draw macOS opened no Metal device and another one
+/// did, the boot screen says which draws instead; the log names the GPU that
+/// draws and the one that shows the display either way.
+#[cfg(feature = "nvk")]
+fn report_drawer() {
+    let Some(gpu) = installed() else {
+        return;
+    };
+    let bound = &gpu.start.bound;
+    let taken = display::taken_index();
+    let wanted = gate::metal_choice(bound, taken).serve.first().copied();
+    let served = gate::served_gpu(0);
+    if let (Some(wanted), Some(served)) = (wanted, served)
+        && wanted != served
+    {
+        crate::status::warning(&stela_boot_core::gpu_status::draws_instead(
+            &bound[wanted].market,
+            &bound[served].market,
+        ));
+    }
+    let named = |index: Option<usize>| match index.and_then(|index| bound.get(index)) {
+        Some(gpu) => format!("the {} at {}", gpu.market, gpu.name),
+        None => String::from("none"),
+    };
+    output::arguments(format_args!(
+        "GPU USE draws macOS: {}; shows the display: {}\n",
+        named(served),
+        match taken {
+            Some(_) => named(taken),
+            None => String::from("no GPU output"),
+        }
+    ));
 }
 
 /// When a GPU's display shows on a laptop's built-in panel, set the panel's
@@ -2109,6 +2929,42 @@ pub(super) fn panel_brightness(
                 )),
             }
         }
+    }
+}
+
+/// Where an AMD GPU was claimed, name once each of AMD's graphics ACPI
+/// methods a display function's companion holds, of the `companions` the
+/// census found for `adapters`, which amdgpu calls only where Linux builds
+/// its ACPI support and Stela's profile does not, and what it does without
+/// it (`stela_drivers::probe::gpu_methods`).
+pub(super) fn amd_acpi_methods(
+    acpi: Option<&'static super::aml::HostAcpi>,
+    claimed: &[Claimed],
+    adapters: Vec<gpu::Adapter>,
+    companions: Vec<(stela_drivers::bus::pci::Address, String)>,
+) {
+    use stela_drivers::probe::gpu_methods::{self, METHODS};
+    if !claimed
+        .iter()
+        .any(|gpu| gpu.stack.vendor == stela_drivers::gpu::Vendor::Amd)
+    {
+        return;
+    }
+    let Some(acpi) = acpi else { return };
+    let then = "amdgpu runs without AMD's graphics ACPI methods";
+    let Some(found) = acpi.firmware("AMD graphics methods", then, false, move |session| {
+        gpu_methods::find(session, &adapters, &companions)
+    }) else {
+        return;
+    };
+    for (method, path) in found {
+        let response = METHODS
+            .iter()
+            .find(|(name, _)| *name == method)
+            .map_or("", |(_, response)| response);
+        output::arguments(format_args!(
+            "UNSUPPORTED GPU ACPI {method} at {path}: amdgpu is built without ACPI; {response}\n"
+        ));
     }
 }
 
@@ -2197,8 +3053,14 @@ pub(super) fn open(machine: Machine, claimed: Vec<Claimed>) -> Result<(), Error>
         devices: RefCell::new(BTreeMap::new()),
         lines: RefCell::new(lines),
         reported: RefCell::new(BTreeSet::new()),
+        repeats: RefCell::new(Default::default()),
+        warned: RefCell::new(stela_boot_core::gpu_triage::Repeats::new()),
         first_error: RefCell::new(None),
         gsp_start: RefCell::new(Default::default()),
+        gpus: claimed
+            .iter()
+            .map(|claimed| (claimed.name.clone(), claimed.stack.vendor))
+            .collect(),
     };
     // SAFETY: boot's original code and allocator remain installed permanently.
     unsafe {
@@ -2207,6 +3069,10 @@ pub(super) fn open(machine: Machine, claimed: Vec<Claimed>) -> Result<(), Error>
     }
     #[cfg(feature = "nvk")]
     BOOT_CPU.store(host::processor(), Ordering::Relaxed);
+    // Linux's tasks run on 16 KiB stacks, where a driver's failed probe
+    // stops the boot.
+    #[cfg(feature = "nvk")]
+    stack::keep_for_stop(window);
     let (owner, threads, job) = work.dispatch_linux(|runtime| {
         Ok(mount_and_start(
             work,
@@ -2218,10 +3084,15 @@ pub(super) fn open(machine: Machine, claimed: Vec<Claimed>) -> Result<(), Error>
         ))
     })??;
     // On the boot screen too, for the case that another adapter shows it.
-    for (name, driver, dark) in &job.unbound {
-        crate::status::warning(&stela_boot_core::gpu_status::unbound(name, driver, *dark));
+    for unbound in &job.unbound {
+        crate::status::warning(&stela_boot_core::gpu_status::unbound(
+            &unbound.market,
+            &unbound.name,
+            unbound.driver,
+            unbound.picture,
+        ));
     }
-    let result = job.result.map_err(Error::Init);
+    let result = job.result.clone().map_err(Error::Init);
     #[cfg(feature = "nvk")]
     let result = result.and_then(|()| {
         if claiming && job.bound.is_empty() {
@@ -2245,7 +3116,7 @@ pub(super) fn open(machine: Machine, claimed: Vec<Claimed>) -> Result<(), Error>
         #[cfg(feature = "nvk")]
         heap_bytes,
         #[cfg(feature = "nvk")]
-        mappings: RefCell::new(BTreeMap::new()),
+        mappings: RefCell::new(stela_boot_core::client_fault::Mappings::default()),
         #[cfg(feature = "nvk")]
         mesa_threads: RefCell::new(BTreeMap::new()),
         #[cfg(feature = "nvk")]
@@ -2379,37 +3250,18 @@ fn mount_and_start(
     Ok((owner, threads, job))
 }
 
-/// The claimed GPUs in the two turns of their probes: first those that may
+/// The claimed GPUs in the two turns of their probes, as the selection put
+/// them ([`stela_drivers::gpu::selection::Choice`]): first those that may
 /// serve the Metal device, then those that may only show the frames another
-/// draws ([`stela_drivers::gpu::stack::may_only_show_frames_of`]), each in
-/// the claims' order: a GPU whose kind only its probe tells waits for a
-/// known discrete one. A probe of the second turn that hangs or fails then
-/// costs its own GPU, not the one macOS draws on.
+/// draws, each in the claims' order. A probe of the second turn that hangs or
+/// fails then costs its own GPU, not the one macOS draws on.
 fn by_probe_turn(
     claimed: ManuallyDrop<Vec<Claimed>>,
 ) -> (ManuallyDrop<Vec<Claimed>>, ManuallyDrop<Vec<Claimed>>) {
-    #[cfg(feature = "nvk")]
-    {
-        let mut drawing = Vec::new();
-        let (first, later): (Vec<_>, Vec<_>) = ManuallyDrop::into_inner(claimed)
-            .into_iter()
-            .partition(|claimed| {
-                let draws = claimed.stack.draws();
-                let first = stela_drivers::gpu::stack::may_only_show_frames_of(
-                    &drawing,
-                    draws,
-                    claimed.integrated,
-                )
-                .is_none();
-                if first && draws {
-                    drawing.push(stela_drivers::gpu::stack::drawing_kind(claimed.integrated));
-                }
-                first
-            });
-        (ManuallyDrop::new(first), ManuallyDrop::new(later))
-    }
-    #[cfg(not(feature = "nvk"))]
-    (claimed, ManuallyDrop::new(Vec::new()))
+    let (later, first): (Vec<_>, Vec<_>) = ManuallyDrop::into_inner(claimed)
+        .into_iter()
+        .partition(|claimed| cfg!(feature = "nvk") && claimed.later);
+    (ManuallyDrop::new(first), ManuallyDrop::new(later))
 }
 
 /// Probes `later`, the GPUs that would only show another's frames, after the
@@ -2428,16 +3280,7 @@ fn probe_later(
         // Linux did not start; nothing can bind them.
         return Ok(());
     }
-    let mut names: Vec<(String, &'static str, bool)> = later
-        .iter()
-        .map(|claimed| {
-            (
-                claimed.name.clone(),
-                claimed.stack.kernel.driver,
-                claimed.shows_screen,
-            )
-        })
-        .collect();
+    let mut names: Vec<Unbound> = later.iter().map(Unbound::of).collect();
     let deadline = time
         .now_ns()
         .and_then(|now| {
@@ -2457,11 +3300,12 @@ fn probe_later(
         unsafe { threads.submit(later_job) }.map_err(|refusal| Error::Submit(refusal.error))?;
     // Their GPUs are reported unbound with why, and the first turn's go on.
     let mut lost = |job: &mut Started, why: &dyn core::fmt::Display| {
-        for (name, driver, dark) in names.drain(..) {
+        for unbound in names.drain(..) {
             output::arguments(format_args!(
-                "GPU {name}: {driver}'s probe {why}; the GPUs that started go on without it\n"
+                "GPU {}: {}'s probe {why}; the GPUs that started go on without it\n",
+                unbound.name, unbound.driver
             ));
-            job.unbound.push((name, driver, dark));
+            job.unbound.push(unbound);
         }
     };
     match wait_for_child(
@@ -2583,7 +3427,7 @@ pub(super) enum Error {
     Srcu(stela_linux::srcu::Error),
     Submit(stela_linux::task::runtime::SubmitError),
     Child(Outcome),
-    Init(Errno),
+    Init(gpu::stack::StartError),
     Timeout,
     #[cfg(feature = "nvk")]
     NoDevices,
@@ -2606,7 +3450,7 @@ impl core::fmt::Display for Error {
             Self::Srcu(error) => write!(f, "{error}"),
             Self::Submit(error) => write!(f, "GPU startup job refused: {error:?}"),
             Self::Child(outcome) => write!(f, "GPU startup child ended: {outcome:?}"),
-            Self::Init(error) => write!(f, "Linux initialization failed: errno {}", -error),
+            Self::Init(error) => write!(f, "Linux initialization failed: {error}"),
             Self::Timeout => {
                 f.write_str("GPU startup exceeded its deadline; native owners remain held")
             }
@@ -2627,6 +3471,18 @@ impl Installed {
 /// When the environment's pending events were raised, as a TSC value: the
 /// age the boot PE's run loop bounds ([`pump_due`]).
 static PENDING_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// When the running pump's budget ends, in TSC ticks ([`pump_should_leave`]).
+static PUMP_LEAVE_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether the running pump should end its step at the next reschedule
+/// point inside it (a delay in preemptible Linux task context): the same
+/// reasons that end it between steps.
+fn pump_should_leave() -> bool {
+    super::service::shutdown_pending()
+        || host::rdtsc() >= PUMP_LEAVE_AT.load(Ordering::Relaxed)
+        || super::storage::host_drivers_wanted()
+}
 
 /// How long the environment's work may wait while the boot PE runs guest
 /// code at EL1 or EL2 with interrupts unmasked: it may hold a lock that
@@ -2980,6 +3836,18 @@ fn pump_as(taker: Taker, guest_work: &dyn Fn() -> bool) {
             &PUMPS.by_deadline
         };
         cause.fetch_add(1, Ordering::Relaxed);
+        // A long step ends at its next reschedule point once the budget is
+        // spent or a core waits for the lock; the task resumes on a later
+        // pump. Removed on every way out of this dispatch.
+        struct Unbound(Pin<&'static stela_drivers::platform::work::Runtime<SLOTS>>);
+        impl Drop for Unbound {
+            fn drop(&mut self) {
+                self.0.bound_steps(None);
+            }
+        }
+        PUMP_LEAVE_AT.store(started.saturating_add(budget), Ordering::Relaxed);
+        runtime.bound_steps(Some(pump_should_leave));
+        let _unbound = Unbound(runtime);
         let mut first = true;
         loop {
             // What is raised from here on this pass takes: the step runs
