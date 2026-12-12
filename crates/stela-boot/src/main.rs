@@ -22,7 +22,6 @@ use uefi::{
     boot::{AllocateType, MemoryType},
     mem::memory_map::MemoryMap,
 };
-#[cfg(feature = "diagnostics")]
 mod audio_check;
 mod boot_exit;
 mod choice;
