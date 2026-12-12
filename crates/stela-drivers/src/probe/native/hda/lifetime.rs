@@ -19,6 +19,11 @@ use core::cell::RefCell;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Pci(hda::pci::AttachError),
+    /// The mount's controller did not come back to D0 before its cold
+    /// attach.
+    PowerUp,
+    /// The controller did not accept memory decoding before its cold attach.
+    Decode,
     Controller(audio::Error),
     Preparation(preparation::Error),
     Dma(DmaError),
@@ -262,6 +267,18 @@ impl<R: NativeRegisters, T: audio::Timer + Clone> Native<R, T> {
         {
             return Err(Error::ForeignOriginalUsers);
         }
+        // The mount parked the controller with memory decoding off, and the
+        // firmware may have left it in D3hot. Its cold attach requires D0 and
+        // a decoded BAR; Bus Master stays sealed until the inherited streams
+        // are stopped and the requester is bound below.
+        requester
+            .function_mut()
+            .power_up(&r.clock)
+            .map_err(|_| Error::PowerUp)?;
+        requester
+            .function_mut()
+            .enable_polled_decode()
+            .map_err(|_| Error::Decode)?;
         // SAFETY: actual original requester/root, exact kept BAR provider and
         // exclusive conventional/D0/decode/firmware exclusion are constructor
         // prerequisites. No private bind/new DMA occurs in this cold stage.
